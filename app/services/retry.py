@@ -21,6 +21,16 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+
+class PermanentError(RuntimeError):
+    """Retrying cannot fix this one — raise it instead of a plain RuntimeError.
+
+    Providers use it for "this payload/format/method will never work" cases
+    (e.g. Baidu rejecting a raw-body PUT), so ``retry_async`` gives up at once
+    and the caller can switch strategy or report a readable message.
+    """
+
+
 # Substrings that mark an error as permanent. Matching on the message is
 # crude but these come from Baidu/PCS JSON bodies that we surface verbatim
 # in RuntimeError messages.
@@ -54,7 +64,7 @@ _NEVER_RETRY_EXC = (
 
 def is_retryable(exc: BaseException) -> bool:
     """Return True if retrying the operation could plausibly succeed."""
-    if isinstance(exc, _NEVER_RETRY_EXC):
+    if isinstance(exc, (PermanentError, *_NEVER_RETRY_EXC)):
         return False
     text = str(exc)
     lowered = text.lower()

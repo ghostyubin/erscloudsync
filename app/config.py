@@ -28,6 +28,12 @@ SYNC_RETRY_DELAY = float(os.environ.get("BAUDUSYNC_RETRY_DELAY", "3"))
 # 1 restores the old sequential behaviour.
 UPLOAD_CONCURRENCY = int(os.environ.get("BAUDUSYNC_UPLOAD_CONCURRENCY", "4"))
 
+# 百度上传走「locateupload 动态域名 + PUT 裸 body」而不是固定的
+# d.pcs.baidu.com + multipart。PUT 的前提是应用凭据被允许，所以代码里还有一层
+# 自动回退；这个开关是给「整轮都别试」准备的（0/false 关闭）。
+BAIDU_DYNAMIC_UPLOAD = os.environ.get(
+    "BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD", "1").lower() not in ("0", "false", "no")
+
 # Real-time sync: how long the file watcher waits for the tree to go quiet
 # before starting a cycle. A long copy (hundreds of GB) keeps emitting events,
 # which would postpone the sync indefinitely, so once a batch has been pending

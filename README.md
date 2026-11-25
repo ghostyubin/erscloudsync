@@ -114,6 +114,7 @@ docker compose pull && docker compose up -d
 | BAUDUSYNC_NOTIFY_URL | (空) | 通知网关地址，如 `https://notify.example.com`（界面上可覆盖）|
 | BAUDUSYNC_NOTIFY_KEY | (空) | 通知网关的分组 token（界面上可覆盖）|
 | BAUDUSYNC_NOTIFY_QUIET | 60 | 文件夹静默多少秒后推送（界面上可覆盖）|
+| BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD | 1 | 上传走 locateupload 动态域名 + PUT 裸 body；`0` 退回固定域名 + multipart |
 | BAIDU_APP_KEY | (内置) | 百度网盘 OAuth App Key |
 | BAIDU_APP_SECRET | (内置) | 百度网盘 OAuth App Secret |
 | BAIDU_REDIRECT_URI | oob | OAuth 回调方式 |
@@ -621,6 +622,33 @@ block_list = ["d41d8cd98f00b204e9800998ecf8427e"]
 
 `precreate` 会返回 uploadid 且 `block_list: []`（没有分片要传），跳过超级上传直接
 `create` 即可落地一个 0 字节文件。代码里由 `EMPTY_FILE_MD5` 常量处理。
+
+### 大文件传到一半报 `31299 Invalid param part_id`
+
+`superfile2` 的 `partseq` 只接受 **0–2047**，也就是单个文件最多 2048 个分片。
+旧版本把分片大小写死 4 MiB，10 GiB 的文件会切成 2601 片，第 2049 片（partseq=2048）
+起必然被拒，报 `31299`——而官方文档把这个错误码解释成「第一个分片小于 4MB」，
+照着查会完全跑偏（其中一个 10.16 GiB 的 zip 就因此每轮白传 8 GiB 才失败）。
+
+现在分片大小按文件大小动态选（4 / 8 / 16 / 32 / 64 MiB），保证片数 ≤ 2048：
+
+| 文件大小 | 分片 | 片数 |
+|---|---|---|
+| ≤ 8 GiB | 4 MiB | ≤ 2048 |
+| ≤ 16 GiB | 8 MiB | ≤ 2048 |
+| ≤ 32 GiB | 16 MiB | ≤ 2048 |
+| ≤ 64 GiB | 32 MiB | ≤ 2048 |
+| ≤ 128 GiB | 64 MiB | ≤ 2048 |
+| > 128 GiB | — | 上传前直接报错，提示分卷 |
+
+超过 128 GiB 的文件会在**上传第一个字节之前**就失败，不会再白传一遍。另外要注意
+百度自己的单文件上限：普通用户 4 GB、会员 10 GB、超级会员 20 GB，超了会在 `create`
+阶段报 `31365`。
+
+分片传输本身也换成了 `locateupload` 拿到的就近上传域名 + `PUT` 裸 body（少一层
+multipart 包装，长连接/移动网络下更稳）。如果这套凭据不接受 PUT，代码会自动回退到
+原来的 multipart POST，并在日志里留一条 warning；想强制关掉可以设
+`BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD=0`。
 
 ### 某个文件一直失败、同步记录刷屏
 

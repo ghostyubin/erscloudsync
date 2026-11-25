@@ -17,8 +17,8 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
-from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY
-from app.services.retry import retry_async
+from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY, BAIDU_DYNAMIC_UPLOAD
+from app.services.retry import retry_async, PermanentError
 from app import database as db
 
 logger = logging.getLogger(__name__)
@@ -85,13 +85,83 @@ PCS_API_BASE = "https://d.pcs.baidu.com/rest/2.0/pcs"
 
 # Upload thresholds
 MAX_SIMPLE_UPLOAD_SIZE = 4 * 1024 * 1024  # 4MB - use simple upload below this
-BLOCK_SIZE = 4 * 1024 * 1024  # 4MB blocks for chunked upload
 DOWNLOAD_CHUNK_SIZE = 256 * 1024  # 256KB chunks for download progress reporting
+
+# 分片上传的硬上限：superfile2 的 partseq 实测只接受 0..2047。
+# 写死 4MiB 时，>8GiB 的文件第 2049 片起全部被拒，报 errno 31299
+# "Invalid param part_id"（官方文档把这个码解释成「第一个分片小于 4MB」，
+# 是误导；AList issue #5757 也是同一现象）。10.16GiB 的文件会切成 2601 片，
+# 每轮白传 8GiB 才失败。所以分片大小按文件大小分档，保证片数 <= 2048。
+MAX_BLOCK_COUNT = 2048
+BLOCK_SIZE_STEPS_MB = (4, 8, 16, 32, 64)
+BLOCK_SIZE = BLOCK_SIZE_STEPS_MB[0] * 1024 * 1024  # 最小分片（0 字节/小文件）
+MAX_BLOCK_SIZE = BLOCK_SIZE_STEPS_MB[-1] * 1024 * 1024
+
+# 同时驻留内存的分片总预算。大分片时按它压低并发，避免
+# workers × block_size 把 2GB 限制的容器撑爆。
+UPLOAD_MEMORY_BUDGET = 256 * 1024 * 1024
+
+# locateupload 返回的上传域名缓存时长（参考实现用 6 小时）
+UPLOAD_SERVER_TTL = 6 * 3600
+# locateupload 的 appid：百度网盘 Web 端固定值，和 access_token 的应用无关
+LOCATE_UPLOAD_APPID = "250528"
 
 # MD5 of the empty string. A 0-byte upload must send this as its single block
 # MD5: precreate rejects an empty block_list with errno 2, which reads like
 # "file not found" and sent us hunting for a path bug that was never there.
 EMPTY_FILE_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
+
+# 动态域名缓存。key 里带 token 前缀，换号/刷新 token 后不会复用错域名。
+_UPLOAD_SERVER_CACHE: dict = {"base": "", "at": 0.0, "token": ""}
+
+
+def block_size_for(file_size: int) -> Optional[int]:
+    """按文件大小挑分片大小，保证片数不超过 ``MAX_BLOCK_COUNT``。
+
+    返回 ``None`` 表示即使最大分片也切不下（>128GiB），调用方应当直接报错，
+    而不是让上传跑到第 2049 片才失败。
+    """
+    if file_size <= 0:
+        return BLOCK_SIZE
+    for mb in BLOCK_SIZE_STEPS_MB:
+        size = mb * 1024 * 1024
+        if math.ceil(file_size / size) <= MAX_BLOCK_COUNT:
+            return size
+    return None
+
+
+def pick_upload_server(payload: dict) -> Optional[str]:
+    """从 locateupload 响应里挑一个 https 上传域名。
+
+    返回形如 ``https://c3.pcs.baidu.com/rest/2.0/pcs`` 的基地址，
+    没有可用条目时返回 ``None``（调用方退回固定域名）。
+    """
+    for item in (payload.get("servers") or []):
+        server = (item or {}).get("server") or ""
+        if server.startswith("https://"):
+            return server.rstrip("/") + "/rest/2.0/pcs"
+    return None
+
+
+def too_large_message(file_size: int, remote_path: str) -> str:
+    """分片数无法压到上限以内时的可读错误（含百度单文件大小限制提示）。"""
+    return (
+        f"文件过大，无法上传：{os.path.basename(remote_path)} "
+        f"{file_size / 1024 ** 3:.2f} GiB。百度网盘分片数上限 {MAX_BLOCK_COUNT}，"
+        f"即使按最大 {MAX_BLOCK_SIZE // 1024 // 1024}MiB 分片也切不下"
+        f"（上限约 {(MAX_BLOCK_COUNT * MAX_BLOCK_SIZE) / 1024 ** 3:.0f}GiB），"
+        f"请分卷后再传。另注：百度单文件上限为普通用户 4GB、会员 10GB、"
+        f"超级会员 20GB。"
+    )
+
+
+class _PutNotSupported(PermanentError):
+    """superfile2 不接受 PUT 裸 body。
+
+    只在「0 号分片试传」阶段抛出：那时候整轮还没开始，直接判死是最省事的。
+    已经决定用 PUT 之后的分片不会抛它（改用普通 RuntimeError 走重试），
+    否则个别分片抽风就会把整个文件判死。
+    """
 
 
 def _non_json_error(what: str, text: str) -> RuntimeError:
@@ -129,6 +199,10 @@ class BaiduProvider(CloudProvider):
         # Directories already ensured during this provider's lifetime, so a
         # task with 500 files in one folder does not issue 500 create calls.
         self._created_dirs: set[str] = set()
+        # 分片传输方式：None = 还没试过，True = PUT 裸 body 可用，
+        # False = 已被拒、本实例后续一律走 multipart POST。
+        self._superfile_put: Optional[bool] = (
+            None if BAIDU_DYNAMIC_UPLOAD else False)
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -468,19 +542,128 @@ class BaiduProvider(CloudProvider):
         file_size = os.path.getsize(local_path)
         return await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer)
 
+    async def _locate_upload_server(self, remote_path: str,
+                                    uploadid: str) -> str:
+        """取当前出口 IP 对应的上传域名，失败就退回固定域名。
+
+        ``locateupload`` 返回一组 ``servers``（``https://c3.pcs.baidu.com``
+        之类），按运营商/地域给的地址通常比固定入口稳。缓存 6 小时，
+        换 access_token 后自动失效。
+
+        这个接口不是必须的：拿不到就沿用 ``PCS_API_BASE``，上传照旧能跑。
+        """
+        now = time.time()
+        cached = _UPLOAD_SERVER_CACHE
+        token = (self.access_token or "")[-16:]
+        if (cached["base"] and cached["token"] == token
+                and now - cached["at"] < UPLOAD_SERVER_TTL):
+            return cached["base"]
+
+        session = await self._get_session()
+        params = {
+            "method": "locateupload",
+            "appid": LOCATE_UPLOAD_APPID,
+            "upload_version": "2.0",
+            "access_token": self.access_token,
+            "path": remote_path,
+            "uploadid": uploadid,
+        }
+        try:
+            async with session.get(f"{PCS_API_BASE}/file",
+                                   params=params) as resp:
+                text = await resp.text()
+                data = json.loads(text)
+            if data.get("error_code"):
+                raise RuntimeError(str(data))
+            base = pick_upload_server(data)
+            if not base:
+                raise RuntimeError(f"locateupload 没有返回 https 地址: {data}")
+            cached.update(base=base, at=now, token=token)
+            logger.debug("Upload host for %s: %s",
+                         os.path.basename(remote_path), base)
+            return base
+        except Exception as exc:  # noqa: BLE001 - 纯优化项，失败不算错误
+            logger.warning("locateupload 失败，改用固定上传域名：%s", exc)
+            cached.update(base=PCS_API_BASE, at=now, token=token)
+            return PCS_API_BASE
+
+    async def _upload_block_once(self, session, upload_base: str,
+                                  remote_path: str, uploadid: str, idx: int,
+                                  block_data: bytes, on_progress,
+                                  use_put: bool, probe: bool = False) -> None:
+        """上传一个分片（单次尝试，重试由调用方负责）。
+
+        ``use_put=True`` 时把裸字节 PUT 到 ``superfile2``；否则退回
+        multipart POST。前者少一层包装，也不用把整块再拷进 form 编码。
+
+        ``probe=True`` 表示这是决定传输方式的试传：PUT 被拒要立刻抛出
+        ``_PutNotSupported``（不重试），好让调用方回退到 POST。
+        """
+        part_params = {
+            "method": "upload",
+            "type": "tmpfile",
+            "access_token": self.access_token,
+            "path": remote_path,
+            "uploadid": uploadid,
+            "partseq": idx,
+        }
+        # A payload can only be consumed once, so it must be built
+        # inside the attempt (not reused across retries).
+        payload = _BlockPayload(block_data, on_progress=on_progress,
+                                filename=f"block_{idx}")
+        url = f"{upload_base}/superfile2"
+        if use_put:
+            request = session.put(url, params=part_params, data=payload)
+        else:
+            form = aiohttp.FormData()
+            form.add_field("file", payload, filename=f"block_{idx}")
+            request = session.post(url, params=part_params, data=form)
+
+        async with request as resp:
+            # /pcs/superfile2 sometimes returns text/html Content-Type for JSON
+            text = await resp.text()
+            if not text.strip():
+                if use_put and probe:
+                    raise _PutNotSupported(
+                        f"分片 {idx} PUT 返回空响应（HTTP {resp.status}），"
+                        f"该接口可能只接受 multipart POST")
+                raise RuntimeError(
+                    f"分片 {idx} 上传返回空响应（HTTP {resp.status}）")
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                # PUT 被当成非法请求时，百度常直接回一个 HTML 错误页
+                if use_put and probe and resp.status in (400, 403, 404, 405, 501):
+                    raise _PutNotSupported(
+                        f"分片 {idx} PUT 被拒（HTTP {resp.status}）")
+                raise _non_json_error(f"分片 {idx} 上传返回非 JSON", text)
+            if data.get("error_code"):
+                raise RuntimeError(f"Block {idx} upload failed: {data}")
+            # /pcs/superfile2 returns {"md5": "..."} on success
+            if not data.get("md5"):
+                raise RuntimeError(
+                    f"Block {idx} upload no md5 in response: {data}")
+
     async def _chunked_upload(self, local_path: str, remote_path: str,
                                file_size: int, progress_callback=None,
                                _transfer=None) -> bool:
         """Upload a large file using the precreate/upload/create flow."""
-        num_blocks = math.ceil(file_size / BLOCK_SIZE)
+        # 分片大小按文件大小分档，保证片数 <= MAX_BLOCK_COUNT。
+        # 切不下就直接抛可读错误：绝不先白传 8GiB 再让第 2049 片报 31299。
+        block_size = block_size_for(file_size)
+        if block_size is None:
+            raise PermanentError(too_large_message(file_size, remote_path))
+        num_blocks = math.ceil(file_size / block_size)
         upload_concurrency = UPLOAD_CONCURRENCY
+        # 大分片时压低并发，(workers × block_size) 不超过内存预算。
+        worker_limit = max(1, UPLOAD_MEMORY_BUDGET // block_size)
 
         # Calculate block MD5s in a thread to avoid blocking the event loop
         def _calc_md5s():
             md5_list = []
             with open(local_path, "rb") as f:
                 for i in range(num_blocks):
-                    block_data = f.read(BLOCK_SIZE)
+                    block_data = f.read(block_size)
                     block_md5 = hashlib.md5(block_data).hexdigest()
                     md5_list.append(block_md5)
             return md5_list
@@ -531,7 +714,11 @@ class BaiduProvider(CloudProvider):
         uploadid = await retry_async(
             do_precreate, what=f"precreate {os.path.basename(remote_path)}")
 
-        # 2. Upload blocks — in parallel, each block retried independently.
+        # 2. 上传域名：locateupload 按当前出口 IP 挑最近的服务器。
+        #    固定走 d.pcs.baidu.com 在移动网络/长连接下更容易被掐。
+        upload_base = await self._locate_upload_server(remote_path, uploadid)
+
+        # 3. Upload blocks — in parallel, each block retried independently.
         # Blocks finish out of order, so progress is aggregated through a
         # shared counter instead of a per-block absolute offset.
         state = {"total": 0}
@@ -545,41 +732,9 @@ class BaiduProvider(CloudProvider):
                     _transfer.transferred = min(state["total"], file_size)
             return cb
 
-        async def upload_block(idx: int, block_data: bytes) -> None:
-            """Single attempt at uploading one block."""
-            part_params = {
-                "method": "upload",
-                "access_token": self.access_token,
-                "type": "tmpfile",
-                "path": remote_path,
-                "uploadid": uploadid,
-                "partseq": idx,
-            }
-            # A payload can only be consumed once, so it must be built
-            # inside the attempt (not reused across retries).
-            block_payload = _BlockPayload(
-                block_data, on_progress=make_progress_cb(idx),
-                filename=f"block_{idx}",
-            )
-            form = aiohttp.FormData()
-            form.add_field("file", block_payload, filename=f"block_{idx}")
-            async with session.post(f"{PCS_API_BASE}/superfile2",
-                                     params=part_params, data=form) as resp:
-                # /pcs/superfile2 sometimes returns text/html Content-Type for JSON
-                text = await resp.text()
-                try:
-                    block_data_resp = json.loads(text)
-                except json.JSONDecodeError:
-                    raise _non_json_error(f"分片 {idx} 上传返回非 JSON", text)
-                if block_data_resp.get("error_code"):
-                    raise RuntimeError(
-                        f"Block {idx} upload failed: {block_data_resp}")
-                # /pcs/superfile2 returns {"md5": "..."} on success
-                if not block_data_resp.get("md5"):
-                    raise RuntimeError(
-                        f"Block {idx} upload no md5 in response: {block_data_resp}")
-
-        async def upload_block_with_retry(idx: int, block_data: bytes) -> None:
+        async def upload_block_with_retry(idx: int, block_data: bytes,
+                                          use_put: bool,
+                                          probe: bool = False) -> None:
             def on_retry(_attempt_no: int, _exc: BaseException) -> None:
                 # Undo the byte count of the failed attempt so the retry
                 # re-adds it instead of double counting.
@@ -587,17 +742,48 @@ class BaiduProvider(CloudProvider):
                 written[idx] = 0
 
             await retry_async(
-                lambda: upload_block(idx, block_data),
+                lambda: self._upload_block_once(
+                    session, upload_base, remote_path, uploadid, idx,
+                    block_data, make_progress_cb(idx), use_put, probe),
                 what=f"block {idx + 1}/{num_blocks} of "
                      f"{os.path.basename(remote_path)}",
                 on_retry=on_retry,
             )
 
+        # 4. 先单独传 0 号分片，用来确认「PUT 裸 body」是否被这套凭据接受。
+        #    失败就整轮回退到 multipart POST，并记住这个结论（实例级），
+        #    后面的文件不再重试 PUT；成功则从 1 号分片开始并发。
+        #    这里捕获所有异常而不是只看某一类：multipart 是验证过可用的老路径，
+        #    与其猜 PUT 为什么不通，不如直接退回去。
+        use_put = bool(self._superfile_put)
+        start_index = 0
+        if num_blocks and self._superfile_put is None:
+            with open(local_path, "rb") as fh:
+                head_block = fh.read(block_size)
+            try:
+                await upload_block_with_retry(0, head_block, use_put=True,
+                                              probe=True)
+                self._superfile_put = True
+                use_put = True
+                start_index = 1
+            except Exception as exc:  # noqa: BLE001 - 回退信号
+                logger.warning(
+                    "PUT 裸 body 上传分片失败（%s: %s），本实例改用 multipart POST",
+                    type(exc).__name__, exc)
+                self._superfile_put = False
+                use_put = False
+                # 连域名一起退回固定入口：试传失败也可能是这台服务器不认，
+                # 而 d.pcs.baidu.com + multipart 是验证过能用的老路径。
+                # 闭包在调用时才读 upload_block，改这里对后续分片即刻生效。
+                upload_base = PCS_API_BASE
+                state["total"] -= written[0]
+                written[0] = 0
+
         # Bounded worker pool. Each worker opens its own file handle so no
         # handle is ever seeked from two coroutines at once, and memory stays
-        # bounded at (workers * BLOCK_SIZE).
+        # bounded at (workers * block_size).
         queue: asyncio.Queue = asyncio.Queue()
-        for i in range(num_blocks):
+        for i in range(start_index, num_blocks):
             queue.put_nowait(i)
 
         abort = asyncio.Event()
@@ -610,10 +796,10 @@ class BaiduProvider(CloudProvider):
                         idx = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         return
-                    fh.seek(idx * BLOCK_SIZE)
-                    block_data = fh.read(BLOCK_SIZE)
+                    fh.seek(idx * block_size)
+                    block_data = fh.read(block_size)
                     try:
-                        await upload_block_with_retry(idx, block_data)
+                        await upload_block_with_retry(idx, block_data, use_put)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - collected below
@@ -625,7 +811,8 @@ class BaiduProvider(CloudProvider):
                         await progress_callback(
                             min(state["total"], file_size), file_size)
 
-        worker_count = max(1, min(upload_concurrency, num_blocks))
+        worker_count = max(1, min(upload_concurrency, worker_limit,
+                                  num_blocks - start_index))
         await asyncio.gather(*(worker() for _ in range(worker_count)))
 
         if errors:
