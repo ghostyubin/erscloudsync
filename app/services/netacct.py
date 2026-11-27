@@ -21,6 +21,21 @@
 from app.services.traffic import traffic
 
 
+# 回环访问不经过容器 eth0，网卡计数器里也没有它。要是也计入「界面流量」，
+# 扣减就会过头，主数字反而变小 —— 健康检查、容器内自测都是这种流量。
+_LOOPBACK_PREFIXES = ("127.",)
+
+
+def _via_network(scope) -> bool:
+    """这个请求是否真的从网卡进来/出去过。"""
+    client = scope.get("client")
+    if not client or not client[0]:
+        # Unix socket 或未知来源：不进网卡，不能算
+        return False
+    host = client[0]
+    return not (host == "::1" or host.startswith(_LOOPBACK_PREFIXES))
+
+
 def _header_bytes(headers) -> int:
     """HTTP 头部线的长度：``name: value\r\n`` 每行多 4 字节。"""
     total = 0
@@ -41,6 +56,9 @@ class NetAcctMiddleware:
     async def __call__(self, scope, receive, send):
         # websocket / lifespan 不产生要计量的 HTTP 实体
         if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        # 回环流量网卡不计，这里也不能计（见 _via_network）
+        if not _via_network(scope):
             return await self.app(scope, receive, send)
 
         # 入站：请求行 + 头部先算上，请求体在 receive 里补
