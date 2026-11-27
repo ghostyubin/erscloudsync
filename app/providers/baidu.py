@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
 from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY, BAIDU_DYNAMIC_UPLOAD
 from app.services.retry import retry_async, PermanentError
+from app.services.traffic import traffic
 from app import database as db
 
 logger = logging.getLogger(__name__)
@@ -728,6 +729,9 @@ class BaiduProvider(CloudProvider):
             def cb(delta: int) -> None:
                 written[idx] += delta
                 state["total"] += delta
+                # 实际推给网盘的字节：这里记，重试时 on_retry 只回退 UI 计数，
+                # 不回退这一笔 —— 失败那一轮真发出去了，白传也要算进去。
+                traffic.add_sent("upload", delta)
                 if _transfer is not None:
                     _transfer.transferred = min(state["total"], file_size)
             return cb
@@ -886,6 +890,7 @@ class BaiduProvider(CloudProvider):
                     async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_SIZE):
                         f.write(chunk)
                         downloaded += len(chunk)
+                        traffic.add_sent("download", len(chunk))
                         if progress_callback:
                             await progress_callback(downloaded, file_size)
             except BaseException:

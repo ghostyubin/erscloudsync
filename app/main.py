@@ -61,10 +61,12 @@ def _setup_file_logging():
 
 
 async def _traffic_ticker():
-    """每 30 秒把网卡计数器的增量并进累计值，并顺手落库。
+    """每 5 秒把累计值落库一次。
 
-    没人开着网页时也得跑：容器重建会把网卡计数清零，那之前没采样过的
-    增量就永远丢了。30 秒是「最多丢 30 秒流量」和「别太吵」的折中。
+    「实际发送」是传输回调按 64KB 累加在内存里的，进程被 kill 时最多丢掉
+    最后一次落库之后的量。5 秒在 10 GB/h 的速度下约等于 14 MB，占万分之
+    一，比让用户等 30 秒落一次划算。网卡计数器的增量也顺便在这里并进去，
+    没人开着网页时同样有效。
     """
     from app.services.traffic import traffic
     while True:
@@ -72,7 +74,7 @@ async def _traffic_ticker():
             await traffic.tick()
         except Exception:  # noqa: BLE001 - 计量坏了不能拖垮进程
             logger.debug("traffic tick failed", exc_info=True)
-        await asyncio.sleep(30)
+        await asyncio.sleep(5)
 
 
 @asynccontextmanager

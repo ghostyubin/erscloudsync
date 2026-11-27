@@ -870,7 +870,10 @@ class SyncEngine:
                         progress.active_transfers.pop(transfer_id, None)
                         progress.transferred_bytes += file_size
                         progress.transferred_upload += file_size
-                        traffic.add("upload", file_size)
+                        # 「有效传输」记云端真正存下的字节：加密任务是密文大小，
+                        # 与 provider 上报的 sent 同口径，白传量才不会被密文
+                        # 溢价（1~20%）污染成假的。
+                        traffic.add("upload", uploaded_size)
                         await db.db_add_log(task_id, "upload", op.remote_path,
                             f"Uploaded {op.local_path}")
                         await _add_record(record_ctx, "upload", op.local_path,

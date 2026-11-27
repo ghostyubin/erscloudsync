@@ -14,6 +14,10 @@ places:
   but they are caused by the user poking at the UI, not by syncing, and having
   them in the headline number made it grow on every page refresh. Measured by
   ``netacct.NetAcctMiddleware``, subtracted in ``snapshot()``.
+* **实际发送**（sent）— 真正推进到网盘 socket 的字节数，由传输回调按
+  64 KB 累加。**失败、重试、被放弃的上传都留在里面**，所以「实际发送 −
+  有效传输」就是白传的流量。没有任务在跑时它一个字节都不动，不会像网卡
+  口径那样被界面轮询带涨 —— 这是 UI 上的主数字。
 * **有效流量**（success）— bytes of files that actually landed in the cloud.
   Incremented once per finished transfer; useful to see how much of the wire
   traffic was wasted. Always <= wire.
@@ -47,6 +51,8 @@ KEY_WIRE_TX = "traffic_wire_tx_raw"
 KEY_WIRE_RX = "traffic_wire_rx_raw"
 KEY_API_IN = "traffic_api_in"
 KEY_API_OUT = "traffic_api_out"
+KEY_SENT_UP = "traffic_sent_upload"
+KEY_SENT_DOWN = "traffic_sent_download"
 
 # 网卡计数器比 HTTP 层多算了 TCP/IP 包头（40 B/段）和 TLS 记录头，扣界面
 # 流量时要把这段补回来。理论值是 2.8%（MSS 1440），但在开了 TSO/GSO 的虚拟
@@ -86,6 +92,11 @@ class TrafficStats:
     # 这部分也走网卡，但不是「同步」产生的，snapshot() 里会扣掉。
     api_in_total: int = 0
     api_out_total: int = 0
+    # 实际推给网盘 / 从网盘拉取的字节数，按块累加。失败、重试、被放弃的
+    # 上传都留在里面 —— 这正是「白传了多少」的来源。没有任务在跑时它
+    # 完全不动（没有块就没有累加），所以不会像网卡口径那样被界面轮询带涨。
+    sent_upload_total: int = 0
+    sent_download_total: int = 0
     # Last raw reading of the kernel counters; None = no baseline yet.
     _last_tx: int | None = None
     _last_rx: int | None = None
@@ -119,6 +130,14 @@ class TrafficStats:
                 await db_get_setting(KEY_WIRE_DOWN, "0") or 0)
             cls.api_in_total = int(await db_get_setting(KEY_API_IN, "0") or 0)
             cls.api_out_total = int(await db_get_setting(KEY_API_OUT, "0") or 0)
+            # 迁移：老库里没有这两个键。用「有效传输」做基线，免得升级后
+            # 主数字从几十 GB 掉到 0，看着像数据丢了。
+            sent_up = await db_get_setting(KEY_SENT_UP, "")
+            sent_down = await db_get_setting(KEY_SENT_DOWN, "")
+            cls.sent_upload_total = (
+                int(sent_up) if sent_up else cls.upload_total)
+            cls.sent_download_total = (
+                int(sent_down) if sent_down else cls.download_total)
             raw_tx = await db_get_setting(KEY_WIRE_TX, "")
             raw_rx = await db_get_setting(KEY_WIRE_RX, "")
             # 空串表示这台机器还没建立过基线：第一次采样只记基线，
@@ -130,6 +149,7 @@ class TrafficStats:
             cls.since = 0.0
             cls.wire_upload_total = cls.wire_download_total = 0
             cls.api_in_total = cls.api_out_total = 0
+            cls.sent_upload_total = cls.sent_download_total = 0
             cls._last_tx = cls._last_rx = None
         cls._loaded = True
 
@@ -146,6 +166,8 @@ class TrafficStats:
             await db_set_setting(KEY_WIRE_DOWN, str(cls.wire_download_total))
             await db_set_setting(KEY_API_IN, str(cls.api_in_total))
             await db_set_setting(KEY_API_OUT, str(cls.api_out_total))
+            await db_set_setting(KEY_SENT_UP, str(cls.sent_upload_total))
+            await db_set_setting(KEY_SENT_DOWN, str(cls.sent_download_total))
             # 基线没建立时不要写空串以外的值，否则重启后会被当成有效历史。
             if cls._last_tx is not None and cls._last_rx is not None:
                 await db_set_setting(KEY_WIRE_TX, str(cls._last_tx))
@@ -247,9 +269,30 @@ class TrafficStats:
             cls._dirty = True
 
     @classmethod
+    def add_sent(cls, direction: str, size: int):
+        """记一笔「实际推给网盘的字节」，按块调用（64KB 粒度）。
+
+        由 provider 的传输回调直接调用，所以必须是同步的：上传时每秒会
+        被调几十上百次，不能有任何 IO。落库交给 ``flush()`` 定时批量做。
+
+        重试不扣减 —— 失败那一轮发出去的字节是真花掉的，正是要统计的部分。
+        """
+        if size <= 0:
+            return
+        if direction == "upload":
+            cls.sent_upload_total += size
+        else:
+            cls.sent_download_total += size
+        if not cls.since:
+            cls.since = time.time()
+        cls._dirty = True
+
+    @classmethod
     async def reset(cls) -> dict:
         cls.upload_total = 0
         cls.download_total = 0
+        cls.sent_upload_total = 0
+        cls.sent_download_total = 0
         cls.wire_upload_total = 0
         cls.wire_download_total = 0
         cls.api_in_total = 0
@@ -332,10 +375,26 @@ class TrafficStats:
         sync_upload = max(0, cls.wire_upload_total - api_up_wire)
         sync_download = max(0, cls.wire_download_total - api_down_wire)
 
+        # 白传 = 实际发出去的 − 真正落到云端的。失败重试、被放弃的大文件、
+        # PUT→POST 回退都只增加前者，所以差额就是白花的流量。
+        sent_up = cls.sent_upload_total
+        sent_down = cls.sent_download_total
+        wasted_up = max(0, sent_up - cls.upload_total)
+        wasted_down = max(0, sent_down - cls.download_total)
+
         return {
             "upload_total": cls.upload_total,
             "download_total": cls.download_total,
             "total": cls.upload_total + cls.download_total,
+            # 实际发送（按块累加，含失败重试）。UI 主数字用它：
+            # 没有任务时它完全不动，不会因为开页面/刷新而自己涨。
+            "sent_upload_total": sent_up,
+            "sent_download_total": sent_down,
+            "sent_total": sent_up + sent_down,
+            # 其中白传的部分
+            "wasted_upload_total": wasted_up,
+            "wasted_download_total": wasted_down,
+            "wasted_total": wasted_up + wasted_down,
             # 网卡实际收发（含界面流量），留作对照
             "wire_upload_total": cls.wire_upload_total,
             "wire_download_total": cls.wire_download_total,

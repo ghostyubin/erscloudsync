@@ -15,6 +15,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
+from app.services.traffic import traffic
 
 # API endpoints
 QR_LOGIN_URL = "https://qrcodeapi.115.com/api/1.0/web/1.0/poll"
@@ -301,6 +302,10 @@ class Provider115(CloudProvider):
                     text = await resp.text()
                     raise RuntimeError(f"OSS upload failed: HTTP {resp.status}: {text[:500]}")
 
+        # 115 的上传是整文件一次流式，没有分片回调可以打点，所以只能在
+        # 这里按文件记一次。失败（异常）走不到这行，因此失败流量不计入 ——
+        # 与百度那条精确到 64 KB 的口径不同，用户已知并接受。
+        traffic.add_sent("upload", file_size)
         if progress_callback:
             await progress_callback(file_size, file_size)
         return True
@@ -368,6 +373,7 @@ class Provider115(CloudProvider):
                     async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_SIZE):
                         f.write(chunk)
                         downloaded += len(chunk)
+                        traffic.add_sent("download", len(chunk))
                         if progress_callback:
                             await progress_callback(downloaded, file_size)
             except BaseException:

@@ -221,26 +221,22 @@ const App = {
             this._renderMetric('stat-up-speed', this.formatSpeed(t.upload_speed || 0));
             this._renderMetric('stat-down-speed', this.formatSpeed(t.download_speed || 0));
 
-            // 主数字用「同步流量」：网卡实际收发减去本服务自己处理的界面流量。
-            // 否则光是页面每秒轮询、刷新一次重下 CSS/JS，数字就会自己往上涨，
-            // 看着像在同步其实只是在看网页。读不到 /proc/net/dev 时退回按文件
-            // 大小的旧口径，别显示成 0 让人以为流量归零了。
-            const wireOk = t.wire_available !== false;
-            const mainVal = wireOk ? (t.sync_total || 0) : (t.total || 0);
+            // 主数字用「实际发送」：传输回调按 64 KB 累加，失败重试和被放弃
+            // 的上传都算在里面，所以差额就是白传。没有任务时它一个字节都
+            // 不动 —— 开页面、刷新都不会让它自己涨。
+            const mainVal = t.sent_total != null ? t.sent_total : (t.total || 0);
             this._renderMetric('stat-traffic', this.formatSize(mainVal));
 
             const label = document.getElementById('stat-traffic-label');
             if (label) {
-                const text = wireOk ? '同步流量' : '累计流量';
+                const text = '流量消耗';
                 if (label.textContent !== text) label.textContent = text;
-                label.title = wireOk
-                    ? `网卡实际收发 ${this.formatSize(t.wire_total || 0)}`
-                        + `（上行 ${this.formatSize(t.wire_upload_total || 0)}`
-                        + ` / 下行 ${this.formatSize(t.wire_download_total || 0)}）\n`
-                        + `其中界面与 API ${this.formatSize(t.api_total || 0)}，已扣除\n`
-                        + `其中有效传输 ${this.formatSize(t.total || 0)}`
-                    : `上传 ${this.formatSize(t.upload_total || 0)} / `
-                        + `下载 ${this.formatSize(t.download_total || 0)}`;
+                label.title = `上行 ${this.formatSize(t.sent_upload_total || 0)}`
+                    + ` / 下行 ${this.formatSize(t.sent_download_total || 0)}\n`
+                    + `其中有效传输 ${this.formatSize(t.total || 0)}\n`
+                    + `其中白传 ${this.formatSize(t.wasted_total || 0)}`
+                    + `（失败重试、放弃的上传）\n`
+                    + `容器网卡总计 ${this.formatSize(t.wire_total || 0)}（含界面轮询，仅参考）`;
             }
         } catch (e) {
             // The strip is informational — never let it break the dashboard.
