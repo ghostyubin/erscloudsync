@@ -7,7 +7,13 @@ places:
   actually sent / received since the counters were last reset. Read straight
   from ``/proc/net/dev``, so it is what the router and the ISP see: retried
   uploads, aborted 8 GiB transfers, PUT→POST fallbacks and TCP retransmits are
-  all included. This is the number a user can hold against a billing page.
+  all included.
+* **同步流量**（sync）— the same wire numbers minus what this service itself
+  served over HTTP (the dashboard polling once a second, the page reloading
+  CSS/JS, downloading a file back out). Those bytes really do leave the box,
+  but they are caused by the user poking at the UI, not by syncing, and having
+  them in the headline number made it grow on every page refresh. Measured by
+  ``netacct.NetAcctMiddleware``, subtracted in ``snapshot()``.
 * **有效流量**（success）— bytes of files that actually landed in the cloud.
   Incremented once per finished transfer; useful to see how much of the wire
   traffic was wasted. Always <= wire.
@@ -39,6 +45,13 @@ KEY_WIRE_UP = "traffic_wire_upload"
 KEY_WIRE_DOWN = "traffic_wire_download"
 KEY_WIRE_TX = "traffic_wire_tx_raw"
 KEY_WIRE_RX = "traffic_wire_rx_raw"
+KEY_API_IN = "traffic_api_in"
+KEY_API_OUT = "traffic_api_out"
+
+# 网卡计数器算上了 TCP/IP 包头（40 B / MSS 1440 B ≈ 2.8%）和 TLS 记录头
+# （约 0.2%），而 netacct 只能数到 HTTP 那一层。减去界面流量时补上这段，
+# 否则每刷一次页面还会剩下几 KB 涨在主数字上。
+HTTP_WIRE_OVERHEAD = 1.03
 
 # Where the kernel exposes per-interface byte counters. Overridable so the
 # parsing can be exercised outside a container (macOS has no /proc).
@@ -66,6 +79,10 @@ class TrafficStats:
     # Interface-level totals (what really left / entered the box).
     wire_upload_total: int = 0
     wire_download_total: int = 0
+    # 本服务自己经手 HTTP 的收发量（界面轮询、页面加载、经 API 下载文件）。
+    # 这部分也走网卡，但不是「同步」产生的，snapshot() 里会扣掉。
+    api_in_total: int = 0
+    api_out_total: int = 0
     # Last raw reading of the kernel counters; None = no baseline yet.
     _last_tx: int | None = None
     _last_rx: int | None = None
@@ -97,6 +114,8 @@ class TrafficStats:
                 await db_get_setting(KEY_WIRE_UP, "0") or 0)
             cls.wire_download_total = int(
                 await db_get_setting(KEY_WIRE_DOWN, "0") or 0)
+            cls.api_in_total = int(await db_get_setting(KEY_API_IN, "0") or 0)
+            cls.api_out_total = int(await db_get_setting(KEY_API_OUT, "0") or 0)
             raw_tx = await db_get_setting(KEY_WIRE_TX, "")
             raw_rx = await db_get_setting(KEY_WIRE_RX, "")
             # 空串表示这台机器还没建立过基线：第一次采样只记基线，
@@ -107,6 +126,7 @@ class TrafficStats:
             cls.upload_total = cls.download_total = 0
             cls.since = 0.0
             cls.wire_upload_total = cls.wire_download_total = 0
+            cls.api_in_total = cls.api_out_total = 0
             cls._last_tx = cls._last_rx = None
         cls._loaded = True
 
@@ -121,6 +141,8 @@ class TrafficStats:
             await db_set_setting(KEY_SINCE, str(cls.since))
             await db_set_setting(KEY_WIRE_UP, str(cls.wire_upload_total))
             await db_set_setting(KEY_WIRE_DOWN, str(cls.wire_download_total))
+            await db_set_setting(KEY_API_IN, str(cls.api_in_total))
+            await db_set_setting(KEY_API_OUT, str(cls.api_out_total))
             # 基线没建立时不要写空串以外的值，否则重启后会被当成有效历史。
             if cls._last_tx is not None and cls._last_rx is not None:
                 await db_set_setting(KEY_WIRE_TX, str(cls._last_tx))
@@ -209,11 +231,26 @@ class TrafficStats:
         cls._dirty = True
 
     @classmethod
+    def add_api(cls, rx: int, tx: int):
+        """记一笔本服务自己处理的 HTTP 流量（入站 rx / 出站 tx）。
+
+        由 ``netacct.NetAcctMiddleware`` 在每个请求收尾时调用，纯内存累加。
+        """
+        if rx > 0:
+            cls.api_in_total += rx
+        if tx > 0:
+            cls.api_out_total += tx
+        if rx > 0 or tx > 0:
+            cls._dirty = True
+
+    @classmethod
     async def reset(cls) -> dict:
         cls.upload_total = 0
         cls.download_total = 0
         cls.wire_upload_total = 0
         cls.wire_download_total = 0
+        cls.api_in_total = 0
+        cls.api_out_total = 0
         # 重新取基线：复位这一瞬间网卡上已有的累计值不能算进新一轮。
         reading = cls._read_net_dev()
         if reading is None:
@@ -284,16 +321,29 @@ class TrafficStats:
         if cls._dirty and (time.time() - cls._last_flush) >= FLUSH_INTERVAL:
             await cls.flush()
 
-        wire_total = cls.wire_upload_total + cls.wire_download_total
+        # 网卡总量里混着「浏览器在刷界面」的字节，扣掉才是同步真正花的。
+        # 应用计数器从进程启动就在累加，比网卡基线早一点点，所以扣减结果
+        # 兜底不为负（同一秒内的时序错位最多差几百字节）。
+        api_up_wire = int(cls.api_out_total * HTTP_WIRE_OVERHEAD)
+        api_down_wire = int(cls.api_in_total * HTTP_WIRE_OVERHEAD)
+        sync_upload = max(0, cls.wire_upload_total - api_up_wire)
+        sync_download = max(0, cls.wire_download_total - api_down_wire)
+
         return {
             "upload_total": cls.upload_total,
             "download_total": cls.download_total,
             "total": cls.upload_total + cls.download_total,
-            # 真实流量：网卡实际收发。UI 主数字用它，下面两个是拆解。
+            # 网卡实际收发（含界面流量），留作对照
             "wire_upload_total": cls.wire_upload_total,
             "wire_download_total": cls.wire_download_total,
-            "wire_total": wire_total,
+            "wire_total": cls.wire_upload_total + cls.wire_download_total,
             "wire_available": cls.wire_available,
+            # 剔掉界面/API 之后的同步流量 —— 界面上的主数字
+            "sync_upload_total": sync_upload,
+            "sync_download_total": sync_download,
+            "sync_total": sync_upload + sync_download,
+            # 本服务自己经手的 HTTP 流量（对网卡口径的估计值）
+            "api_total": api_up_wire + api_down_wire,
             "since": cls.since,
             "upload_speed": round(cls._speed_up, 1),
             "download_speed": round(cls._speed_down, 1),

@@ -5,6 +5,7 @@ Designed to run in Docker on x86 and ARM64 (RK3576) OpenWrt systems.
 """
 
 import asyncio
+import hashlib
 import logging
 import logging.handlers
 import os
@@ -12,11 +13,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.config import WEB_HOST, WEB_PORT, FRONTEND_DIR, LOCAL_SYNC_ROOT, LOG_DIR
 from app.database import init_db
+from app.services.netacct import NetAcctMiddleware
 from app.services.scheduler import scheduler
 from app.version import APP_VERSION
 from app.api import connections, tasks, system, downloads, logs, records, decrypt
@@ -179,21 +181,45 @@ app.include_router(logs.router)
 app.include_router(records.router)
 app.include_router(decrypt.router)
 
+# 统计本服务自己处理的 HTTP 字节，供流量卡片把它从网卡口径里剔掉。
+# 必须包在最外层（add_middleware 就是最外层），静态资源也要算进去。
+app.add_middleware(NetAcctMiddleware)
+
+
+class _VersionedStatic(StaticFiles):
+    """静态资源带 ``?v=<APP_VERSION>`` 才允许长缓存。
+
+    URL 里的版本号一变地址就变，所以缓存一整年不会拿到旧文件；不带版本的
+    裸地址（有人直接访问 /static/js/app.js）仍然每次协商。
+    """
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            versioned = b"v=" in (scope.get("query_string") or b"")
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if versioned else "no-cache"
+            )
+        return response
+
 
 # Serve frontend
 static_dir = FRONTEND_DIR / "static"
 if static_dir.exists():
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount("/static", _VersionedStatic(directory=str(static_dir)), name="static")
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index():
+@app.get("/")
+async def index(request: Request):
     """Serve the main HTML page.
 
     静态资源的 URL 带上了 ``APP_VERSION``：镜像一升级，CSS/JS 的地址就变，
     浏览器不用硬刷新也会去拿新的。以前改过布局但用户仍看到旧样式，多半是
     Safari/Chrome 把 style.css 缓存住了——这里既给资源加版本，也要求 HTML
     本身每次协商一遍。
+
+    ETag 用页面内容的 hash：内容没变就回 304，省掉 60 KB 的下行。以前每次
+    刷新都要把整页重传一遍，白白计入「真实流量」。
     """
     index_path = FRONTEND_DIR / "index.html"
     if not index_path.exists():
@@ -201,7 +227,12 @@ async def index():
     html = index_path.read_text(encoding="utf-8")
     for asset in ("/static/css/style.css", "/static/js/app.js"):
         html = html.replace(f'"{asset}"', f'"{asset}?v={APP_VERSION}"')
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+    etag = '"%s"' % hashlib.md5(html.encode("utf-8")).hexdigest()[:16]
+    headers = {"Cache-Control": "no-cache", "ETag": etag}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return HTMLResponse(html, headers=headers)
 
 
 @app.get("/api")

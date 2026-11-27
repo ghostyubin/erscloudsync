@@ -221,22 +221,24 @@ const App = {
             this._renderMetric('stat-up-speed', this.formatSpeed(t.upload_speed || 0));
             this._renderMetric('stat-down-speed', this.formatSpeed(t.download_speed || 0));
 
-            // 主数字用「网卡实际收发」：失败重传、被放弃的大文件、PUT 回退重发
-            // 都算在里面，这才是对得上出口流量的数。读不到 /proc/net/dev 时
-            // （比如容器用了 host 网络以外的奇怪配置）退回按文件大小的旧口径，
-            // 别显示成 0 让人以为流量归零了。
+            // 主数字用「同步流量」：网卡实际收发减去本服务自己处理的界面流量。
+            // 否则光是页面每秒轮询、刷新一次重下 CSS/JS，数字就会自己往上涨，
+            // 看着像在同步其实只是在看网页。读不到 /proc/net/dev 时退回按文件
+            // 大小的旧口径，别显示成 0 让人以为流量归零了。
             const wireOk = t.wire_available !== false;
-            const mainVal = wireOk ? (t.wire_total || 0) : (t.total || 0);
+            const mainVal = wireOk ? (t.sync_total || 0) : (t.total || 0);
             this._renderMetric('stat-traffic', this.formatSize(mainVal));
 
             const label = document.getElementById('stat-traffic-label');
             if (label) {
-                const text = wireOk ? '真实流量' : '累计流量';
+                const text = wireOk ? '同步流量' : '累计流量';
                 if (label.textContent !== text) label.textContent = text;
                 label.title = wireOk
-                    ? `网卡实际收发：上行 ${this.formatSize(t.wire_upload_total || 0)}`
-                        + ` / 下行 ${this.formatSize(t.wire_download_total || 0)}\n`
-                        + `其中成功传输 ${this.formatSize(t.total || 0)}`
+                    ? `网卡实际收发 ${this.formatSize(t.wire_total || 0)}`
+                        + `（上行 ${this.formatSize(t.wire_upload_total || 0)}`
+                        + ` / 下行 ${this.formatSize(t.wire_download_total || 0)}）\n`
+                        + `其中界面与 API ${this.formatSize(t.api_total || 0)}，已扣除\n`
+                        + `其中有效传输 ${this.formatSize(t.total || 0)}`
                     : `上传 ${this.formatSize(t.upload_total || 0)} / `
                         + `下载 ${this.formatSize(t.download_total || 0)}`;
             }
@@ -2740,25 +2742,41 @@ const App = {
     // ---- Progress Polling ----
     startProgressPolling() {
         if (this.progressTimer) clearTimeout(this.progressTimer);
-        const tick = async () => {
-            if (this.currentView === 'dashboard') {
-                await this.loadDashboard();
-            } else if (this.currentView === 'tasks') {
-                await this.loadTasks();
-            } else if (this.currentView === 'downloads') {
-                this.loadDownloads();
-            } else if (this.currentView === 'logs') {
-                this.loadLogs(true);
-            } else if (this.currentView === 'settings') {
-                this.refreshSettingsActiveCounts();
-            }
-            // Adaptive interval: 1s when sync running (smooth speed/progress),
-            // 3s when idle (less noise)
-            const hasRunning = (this.tasks || []).some(t => t.is_running);
-            const interval = hasRunning ? 1000 : 3000;
-            this.progressTimer = setTimeout(tick, interval);
-        };
-        this.progressTimer = setTimeout(tick, 1000);
+        // 切到后台就停掉轮询。以前标签页被最小化一整天，每秒三个请求照发不误，
+        // 这些字节都会算进出口流量；切回来时立刻补一次，用户感知不到停顿。
+        if (!this._pollVisibilityBound) {
+            this._pollVisibilityBound = true;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && this.progressTimer === null) {
+                    this._pollTick();
+                }
+            });
+        }
+        this.progressTimer = setTimeout(() => this._pollTick(), 1000);
+    },
+
+    async _pollTick() {
+        if (document.visibilityState === 'hidden') {
+            // 挂起：不排下一次，等 visibilitychange 唤醒
+            this.progressTimer = null;
+            return;
+        }
+        if (this.currentView === 'dashboard') {
+            await this.loadDashboard();
+        } else if (this.currentView === 'tasks') {
+            await this.loadTasks();
+        } else if (this.currentView === 'downloads') {
+            this.loadDownloads();
+        } else if (this.currentView === 'logs') {
+            this.loadLogs(true);
+        } else if (this.currentView === 'settings') {
+            this.refreshSettingsActiveCounts();
+        }
+        // Adaptive interval: 1s when sync running (smooth speed/progress),
+        // 3s when idle (less noise)
+        const hasRunning = (this.tasks || []).some(t => t.is_running);
+        const interval = hasRunning ? 1000 : 3000;
+        this.progressTimer = setTimeout(() => this._pollTick(), interval);
     },
 
     async refreshSettingsActiveCounts() {
