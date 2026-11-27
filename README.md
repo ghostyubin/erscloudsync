@@ -117,6 +117,7 @@ docker compose pull && docker compose up -d
 | BAUDUSYNC_NOTIFY_QUIET | 60 | 文件夹静默多少秒后推送（界面上可覆盖）|
 | BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD | 1 | 上传走 locateupload 动态域名 + PUT 裸 body；`0` 退回固定域名 + multipart |
 | BAUDUSYNC_NET_IFACE | (空) | 真实流量只统计指定网卡；空 = 除 `lo` 外全部。容器用 host 网络时才需要指定 |
+| BAUDUSYNC_HTTP_OVERHEAD | 1.01 | 扣除界面流量时给 HTTP 层补的协议开销系数（网卡含 TCP 头，HTTP 层拿不到）。实测 TSO 环境 1.008~1.014，只在数字明显偏大/偏小时才需要调 |
 | BAIDU_APP_KEY | (内置) | 百度网盘 OAuth App Key |
 | BAIDU_APP_SECRET | (内置) | 百度网盘 OAuth App Secret |
 | BAIDU_REDIRECT_URI | oob | OAuth 回调方式 |

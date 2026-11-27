@@ -48,10 +48,13 @@ KEY_WIRE_RX = "traffic_wire_rx_raw"
 KEY_API_IN = "traffic_api_in"
 KEY_API_OUT = "traffic_api_out"
 
-# 网卡计数器算上了 TCP/IP 包头（40 B / MSS 1440 B ≈ 2.8%）和 TLS 记录头
-# （约 0.2%），而 netacct 只能数到 HTTP 那一层。减去界面流量时补上这段，
-# 否则每刷一次页面还会剩下几 KB 涨在主数字上。
-HTTP_WIRE_OVERHEAD = 1.03
+# 网卡计数器比 HTTP 层多算了 TCP/IP 包头（40 B/段）和 TLS 记录头，扣界面
+# 流量时要把这段补回来。理论值是 2.8%（MSS 1440），但在开了 TSO/GSO 的虚拟
+# 网卡上分段由硬件做，实测只有 0.8~1.4%：飞牛上连下三次 app.js，payload
+# 414,696 B，eth0 tx 只涨 418,170 B（1.008），总口径 421,470/415,583（1.014）。
+# 取 1.01 是刻意偏小的：系数偏大时 sync 会被扣成 0，看着像"流量丢了"；
+# 偏小只是每次打开页面残留几 KB，同步一旦跑起来就淹没了。
+HTTP_WIRE_OVERHEAD = float(os.environ.get("BAUDUSYNC_HTTP_OVERHEAD", "1.01"))
 
 # Where the kernel exposes per-interface byte counters. Overridable so the
 # parsing can be exercised outside a container (macOS has no /proc).
