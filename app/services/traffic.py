@@ -367,9 +367,9 @@ class TrafficStats:
         if cls._dirty and (time.time() - cls._last_flush) >= FLUSH_INTERVAL:
             await cls.flush()
 
-        # 网卡总量里混着「浏览器在刷界面」的字节，扣掉才是同步真正花的。
-        # 应用计数器从进程启动就在累加，比网卡基线早一点点，所以扣减结果
-        # 兜底不为负（同一秒内的时序错位最多差几百字节）。
+        # sync_* 是第二代的口径（网卡 − 界面），主数字已经不用它了，留着
+        # 只为兼容旧接口与排障对比。应用计数器从进程启动就在累加，比网卡
+        # 基线早一点点，所以扣减结果兜底不为负。
         api_up_wire = int(cls.api_out_total * HTTP_WIRE_OVERHEAD)
         api_down_wire = int(cls.api_in_total * HTTP_WIRE_OVERHEAD)
         sync_upload = max(0, cls.wire_upload_total - api_up_wire)
