@@ -29,6 +29,7 @@
 - **离线解密工具** - 单文件脚本，凭**密码**或任务**私钥文件**还原，不需要 Docker
 - **日志系统** - 聚合展示所有任务同步日志，支持自动刷新、清除
 - **下载管理** - 从网盘下载文件到本地下载目录
+- **真实流量统计** - 主页「真实流量」直接读容器网卡的收发计数，**失败重传、被放弃的大文件、PUT 回退重发全都算在内**，对得上运营商账单；悬停可看「上行 / 下行 / 其中成功传输」
 - **数据持久化** - 数据库、日志、配置全部持久化到 `/config` 目录
 
 ## 快速开始
@@ -115,6 +116,7 @@ docker compose pull && docker compose up -d
 | BAUDUSYNC_NOTIFY_KEY | (空) | 通知网关的分组 token（界面上可覆盖）|
 | BAUDUSYNC_NOTIFY_QUIET | 60 | 文件夹静默多少秒后推送（界面上可覆盖）|
 | BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD | 1 | 上传走 locateupload 动态域名 + PUT 裸 body；`0` 退回固定域名 + multipart |
+| BAUDUSYNC_NET_IFACE | (空) | 真实流量只统计指定网卡；空 = 除 `lo` 外全部。容器用 host 网络时才需要指定 |
 | BAIDU_APP_KEY | (内置) | 百度网盘 OAuth App Key |
 | BAIDU_APP_SECRET | (内置) | 百度网盘 OAuth App Secret |
 | BAIDU_REDIRECT_URI | oob | OAuth 回调方式 |

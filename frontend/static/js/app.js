@@ -220,11 +220,25 @@ const App = {
             const t = await this.api('GET', '/api/system/traffic');
             this._renderMetric('stat-up-speed', this.formatSpeed(t.upload_speed || 0));
             this._renderMetric('stat-down-speed', this.formatSpeed(t.download_speed || 0));
-            this._renderMetric('stat-traffic', this.formatSize(t.total || 0));
+
+            // 主数字用「网卡实际收发」：失败重传、被放弃的大文件、PUT 回退重发
+            // 都算在里面，这才是对得上出口流量的数。读不到 /proc/net/dev 时
+            // （比如容器用了 host 网络以外的奇怪配置）退回按文件大小的旧口径，
+            // 别显示成 0 让人以为流量归零了。
+            const wireOk = t.wire_available !== false;
+            const mainVal = wireOk ? (t.wire_total || 0) : (t.total || 0);
+            this._renderMetric('stat-traffic', this.formatSize(mainVal));
+
             const label = document.getElementById('stat-traffic-label');
             if (label) {
-                label.title = `上传 ${this.formatSize(t.upload_total || 0)} / `
-                    + `下载 ${this.formatSize(t.download_total || 0)}`;
+                const text = wireOk ? '真实流量' : '累计流量';
+                if (label.textContent !== text) label.textContent = text;
+                label.title = wireOk
+                    ? `网卡实际收发：上行 ${this.formatSize(t.wire_upload_total || 0)}`
+                        + ` / 下行 ${this.formatSize(t.wire_download_total || 0)}\n`
+                        + `其中成功传输 ${this.formatSize(t.total || 0)}`
+                    : `上传 ${this.formatSize(t.upload_total || 0)} / `
+                        + `下载 ${this.formatSize(t.download_total || 0)}`;
             }
         } catch (e) {
             // The strip is informational — never let it break the dashboard.

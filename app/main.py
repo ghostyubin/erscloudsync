@@ -58,6 +58,21 @@ def _setup_file_logging():
     root.addHandler(handler)
 
 
+async def _traffic_ticker():
+    """每 30 秒把网卡计数器的增量并进累计值，并顺手落库。
+
+    没人开着网页时也得跑：容器重建会把网卡计数清零，那之前没采样过的
+    增量就永远丢了。30 秒是「最多丢 30 秒流量」和「别太吵」的折中。
+    """
+    from app.services.traffic import traffic
+    while True:
+        try:
+            await traffic.tick()
+        except Exception:  # noqa: BLE001 - 计量坏了不能拖垮进程
+            logger.debug("traffic tick failed", exc_info=True)
+        await asyncio.sleep(30)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
@@ -101,6 +116,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:  # noqa: BLE001 - never block startup on accounting
         logger.warning(f"Could not load traffic counters: {e}")
 
+    # 真实流量（网卡收发）是按内核累计计数器的差值累加的，采样频率只影响
+    # 多久落一次库，不影响准确性。这个心跳保证没人开着网页时也在走。
+    traffic_task = asyncio.create_task(_traffic_ticker())
+
     logger.info(f"BauduSync ready at http://{WEB_HOST}:{WEB_PORT}")
 
     # 加密中转文件的残骸清理：只在上次被 kill 时才会留下。放到后台跑，
@@ -118,6 +137,13 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down scheduler...")
     await scheduler.stop()
+    traffic_task.cancel()
+    try:
+        await traffic_task
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from app.services.notify import notifier
         await notifier.stop()
