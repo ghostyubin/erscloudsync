@@ -51,6 +51,24 @@ def parse_concurrency(raw, fallback: int = None) -> int:
     return max(CONCURRENCY_MIN, min(CONCURRENCY_MAX, value))
 
 
+async def probe_provider(provider) -> tuple[bool, str]:
+    """连接自检，并且尽量把「为什么失败」带回来。
+
+    百度在限流时不会回 4xx，而是丢一个 HTML 错误页或干脆不回包，`test_connection`
+    会把它吞成 False，界面上就只剩一句「Connection to 我的百度网盘 failed」，
+    看着像账号失效。带上原文才能区分「被限流」和「token 真的坏了」。
+    115 没有 detailed 版本，退回布尔判断。
+    """
+    detailed = getattr(provider, "test_connection_detailed", None)
+    try:
+        if detailed is not None:
+            ok, msg = await detailed()
+            return bool(ok), str(msg or "")
+        return bool(await provider.test_connection()), ""
+    except Exception as exc:  # noqa: BLE001 - 自检失败本身就是结果
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 DEFAULT_EXCLUDE_PATTERNS = (
     ".DS_Store", "._*", ".Spotlight-V100", ".Trashes", ".fseventsd",
     "Thumbs.db", "desktop.ini", "ehthumbs.db",
@@ -91,6 +109,11 @@ class ActiveTransfer:
     file_size: int = 0
     transferred: int = 0
     started_at: float = 0.0
+    # "transferring" while bytes are moving, "finalizing" from the moment the
+    # last block has been sent until the cloud confirms the merge. The byte
+    # counter is already at file_size then, so without this the UI sits at
+    # 100% with a frozen speed while Baidu takes its time (or never answers).
+    phase: str = "transferring"
 
 
 @dataclass
@@ -335,8 +358,19 @@ class SyncEngine:
 
             provider = get_provider(connection["type"], connection["credentials"],
                                     conn_id=connection["id"])
-            if not await provider.test_connection():
-                raise RuntimeError(f"Connection to {connection['name']} failed")
+            # 限流窗口里一次自检失败就放弃整轮，会让 2000 多个待传文件白等
+            # 一个周期（13:12 和 13:24 那两轮就是这样，2 秒就收场了）。
+            # 给一次 5 秒后的复查，仍失败才真的算失败，并把原因带出来。
+            ok, detail = await probe_provider(provider)
+            if not ok:
+                logger.warning("Connection check failed for task %s, retrying once in 5s: %s",
+                               task_id, detail)
+                await asyncio.sleep(5)
+                ok, detail = await probe_provider(provider)
+            if not ok:
+                reason = detail.strip() or "unknown"
+                raise RuntimeError(
+                    f"Connection to {connection['name']} failed: {reason[:300]}")
 
             # Snapshot of the labels every sync_records row carries, so the
             # history panel still reads correctly after the task is deleted.

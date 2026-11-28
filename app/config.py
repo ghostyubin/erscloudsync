@@ -28,6 +28,12 @@ SYNC_RETRY_DELAY = float(os.environ.get("BAUDUSYNC_RETRY_DELAY", "3"))
 # 1 restores the old sequential behaviour.
 UPLOAD_CONCURRENCY = int(os.environ.get("BAUDUSYNC_UPLOAD_CONCURRENCY", "4"))
 
+# 单个分片从「开始发」到「拿到响应」的上限秒数。原来看的是整个会话的 300s：
+# 百度在限流时不会回 4xx，而是把连接吊着，于是最后一片发完（界面已经 100%）
+# 之后要干等 5 分钟才超时重试，看起来就是「传完了却卡住」。
+# 90s 足够传完一个 64MiB 分片（≈5.7Mbps 上行），又不让失败拖太久。
+BLOCK_UPLOAD_TIMEOUT = float(os.environ.get("BAUDUSYNC_BLOCK_TIMEOUT", "90"))
+
 # 百度上传走「locateupload 动态域名 + PUT 裸 body」而不是固定的
 # d.pcs.baidu.com + multipart。PUT 的前提是应用凭据被允许，所以代码里还有一层
 # 自动回退；这个开关是给「整轮都别试」准备的（0/false 关闭）。

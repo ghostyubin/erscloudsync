@@ -116,6 +116,7 @@ docker compose pull && docker compose up -d
 | BAUDUSYNC_NOTIFY_KEY | (空) | 通知网关的分组 token（界面上可覆盖）|
 | BAUDUSYNC_NOTIFY_QUIET | 60 | 文件夹静默多少秒后推送（界面上可覆盖）|
 | BAUDUSYNC_BAIDU_DYNAMIC_UPLOAD | 1 | 上传走 locateupload 动态域名 + PUT 裸 body；`0` 退回固定域名 + multipart |
+| BAUDUSYNC_BLOCK_TIMEOUT | 90 | 单个分片从开始发送到拿到响应的上限（秒）。百度限流时会把连接吊着，设太大就会出现「进度 100% 却卡好几分钟」；设太小会让慢速上行的大分片误判失败 |
 | BAUDUSYNC_NET_IFACE | (空) | 容器网卡总量（悬停里那个参考值）只统计指定网卡；空 = 除 `lo` 外全部。容器用 host 网络时才需要指定 |
 | BAUDUSYNC_HTTP_OVERHEAD | 1.01 | 扣除界面流量时给 HTTP 层补的协议开销系数（网卡含 TCP 头，HTTP 层拿不到）。实测 TSO 环境 1.008~1.014，只在数字明显偏大/偏小时才需要调 |
 | BAIDU_APP_KEY | (内置) | 百度网盘 OAuth App Key |
@@ -125,6 +126,12 @@ docker compose pull && docker compose up -d
 **并发上传数量**除了环境变量，还能在「全局设置 → 同步设置」里直接改（1–16）：
 值存在 `settings` 表（键 `sync_concurrency`），**每一轮同步开始时读取**，改完不用重启，
 下一轮生效。环境变量只是没设置过时的默认值——库里一旦有值，以库为准。
+
+> **百度限流时的建议**：这个数指的是**同时上传几个文件**，单个文件内部还会按
+> `BAUDUSYNC_UPLOAD_CONCURRENCY`（默认 4）并发传分片。百度对非会员账号的上传有
+> QPS/带宽限制，超了不会返回 429，而是把连接吊住不回包（日志里表现为 `TimeoutError`、
+> `SSL shutdown timed out`、`Connection lost`）。家用上行带宽只有几十 Mbps 时，
+> 把它降到 **2** 通常比 4 更稳、整体反而更快——并发高了只是在排队撞限流。
 
 ### 同步完成通知
 

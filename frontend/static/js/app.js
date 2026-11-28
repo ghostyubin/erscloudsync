@@ -333,6 +333,14 @@ const App = {
                 // because the server can sample at any moment and the
                 // backend already tracks transferred bytes atomically.
                 const fileSpeed = t.speed || 0;
+                // 分片都发完了、正在等云端合并：字节已经是 100%，速度也是 0，
+                // 这时候还写「上传中」会让人以为程序卡死。百度限流时这一步
+                // 能被吊到超时，所以必须把真实状态说出来。
+                const finalizing = t.phase === 'finalizing';
+                const statusText = finalizing ? '等待云端确认' : `${actionName}中`;
+                const sizeText = finalizing
+                    ? `${this.formatSize(t.file_size)} · 分片已发完`
+                    : `${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}`;
 
                 return `
                     <div class="transfer-widget">
@@ -351,12 +359,12 @@ const App = {
                         <div class="transfer-bottom">
                             <div class="transfer-status">
                                 <div class="loader" style="width:12px;height:12px;"></div>
-                                <span class="transfer-status-text">${actionName}中</span>
-                                <span class="transfer-size">${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}</span>
+                                <span class="transfer-status-text">${statusText}</span>
+                                <span class="transfer-size">${sizeText}</span>
                             </div>
                             <div class="transfer-right-info">
-                                <span class="transfer-speed">${this.formatSpeed(fileSpeed)}</span>
-                                <span class="dir-tag ${dirTagClass}">${actionName}</span>
+                                <span class="transfer-speed">${finalizing ? '—' : this.formatSpeed(fileSpeed)}</span>
+                                <span class="dir-tag ${dirTagClass}">${finalizing ? '合并' : actionName}</span>
                             </div>
                         </div>
                     </div>`;

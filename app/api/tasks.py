@@ -71,6 +71,9 @@ def _transfers_with_speed(progress) -> list:
             "file_size": t.file_size,
             "transferred": t.transferred,
             "speed": speed,
+            # "finalizing" = 分片发完了，正在等云端合并；字节已经到 100%，
+            # 前端要据此换文案，否则看着像卡死。
+            "phase": getattr(t, "phase", "transferring"),
         })
     # Drop samples for transfers that ended so the dict doesn't grow
     # unbounded across sync runs.

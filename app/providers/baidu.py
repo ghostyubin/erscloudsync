@@ -17,7 +17,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
-from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY, BAIDU_DYNAMIC_UPLOAD
+from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY, BAIDU_DYNAMIC_UPLOAD, BLOCK_UPLOAD_TIMEOUT
 from app.services.retry import retry_async, PermanentError
 from app.services.traffic import traffic
 from app import database as db
@@ -613,12 +613,21 @@ class BaiduProvider(CloudProvider):
         payload = _BlockPayload(block_data, on_progress=on_progress,
                                 filename=f"block_{idx}")
         url = f"{upload_base}/superfile2"
+        # 分片单独限时：会话级的 300s 是给 JSON 接口用的，套在分片上就会
+        # 「最后一片发完 → 界面 100% → 干等五分钟」。超时短一点，失败能快点
+        # 重试，用户也能从日志分辨出是被限流而不是程序卡死。
+        block_timeout = aiohttp.ClientTimeout(
+            total=BLOCK_UPLOAD_TIMEOUT,
+            sock_connect=min(30.0, BLOCK_UPLOAD_TIMEOUT),
+            sock_read=BLOCK_UPLOAD_TIMEOUT)
         if use_put:
-            request = session.put(url, params=part_params, data=payload)
+            request = session.put(url, params=part_params, data=payload,
+                                  timeout=block_timeout)
         else:
             form = aiohttp.FormData()
             form.add_field("file", payload, filename=f"block_{idx}")
-            request = session.post(url, params=part_params, data=form)
+            request = session.post(url, params=part_params, data=form,
+                                   timeout=block_timeout)
 
         async with request as resp:
             # /pcs/superfile2 sometimes returns text/html Content-Type for JSON
@@ -752,6 +761,9 @@ class BaiduProvider(CloudProvider):
                 what=f"block {idx + 1}/{num_blocks} of "
                      f"{os.path.basename(remote_path)}",
                 on_retry=on_retry,
+                # 分片失败八成是百度在限流（不回应/掐 TLS），3 秒后立刻重试
+                # 只会再撞一次墙。15/30 秒的间隔给风控留出冷却窗口。
+                delay=15,
             )
 
         # 4. 先单独传 0 号分片，用来确认「PUT 裸 body」是否被这套凭据接受。
@@ -822,6 +834,12 @@ class BaiduProvider(CloudProvider):
         if errors:
             raise errors[0]
 
+        # 所有分片都发完了，接下来只是等百度合并。字节计数此刻已经等于文件
+        # 大小，界面会停在 100%，所以单独标一个阶段：让用户看到「等待云端
+        # 确认」，而不是以为卡死。限流时这一步可能被吊到超时。
+        if _transfer is not None:
+            _transfer.phase = "finalizing"
+
         # 3. Create (finalize) — retried for the same reason as precreate
         create_params = {
             "method": "create",
@@ -836,8 +854,11 @@ class BaiduProvider(CloudProvider):
         }
 
         async def do_create() -> bool:
+            # 合并本身是个小 JSON 请求，正常 1~3 秒。给它 120s：被限流时会
+            # 一直吊着，等满 300s 再重试毫无意义，还让「100%」多停两分半。
             async with session.post(f"{PAN_API_BASE}/file", params=create_params,
-                                     data=create_data) as resp:
+                                     data=create_data,
+                                     timeout=aiohttp.ClientTimeout(total=120)) as resp:
                 text = await resp.text()
                 try:
                     data = json.loads(text)
@@ -934,10 +955,15 @@ class BaiduProvider(CloudProvider):
         if remote_path in self._created_dirs:
             return True
         try:
-            await self._api_post("/create", {
-                "method": "create_dir",
-                "path": remote_path,
-            })
+            # 建目录走的是 /file?method=create + isdir=1，参数必须放 **body**：
+            #   POST /rest/2.0/xpan/file?method=create&access_token=...
+            #   path=/a/b&isdir=1
+            # 以前写成 /create?method=create_dir，百度直接回 404 的 HTML 错误页，
+            # 被 _non_json_error 包装成「触发限流/风控」的警告——于是每个新目录
+            # 都要白白打一次会被判失败的请求，还让日志里全是假风控，掩盖真限流。
+            # 另外 block_list 不能带（哪怕空数组），带了会返回 errno=2。
+            await self._api_post("/file", {"method": "create"},
+                                 data={"path": remote_path, "isdir": 1})
             self._created_dirs.add(remote_path)
             return True
         except Exception as e:
