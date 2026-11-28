@@ -232,6 +232,10 @@ class BaiduProvider(CloudProvider):
         # Directories already ensured during this provider's lifetime, so a
         # task with 500 files in one folder does not issue 500 create calls.
         self._created_dirs: set[str] = set()
+        # 同一个目录可能被多个并发上传同时「确保存在」：百度对已存在的目录
+        # 会新建一个带时间戳的副本，两次并发 create 就是两个垃圾目录。按路径
+        # 加锁，让第二个协程直接命中上面的缓存。
+        self._dir_locks: dict[str, asyncio.Lock] = {}
         # 分片传输方式：None = 还没试过，True = PUT 裸 body 可用，
         # False = 已被拒、本实例后续一律走 multipart POST。
         self._superfile_put: Optional[bool] = (
@@ -1031,36 +1035,75 @@ class BaiduProvider(CloudProvider):
     async def create_directory(self, remote_path: str) -> bool:
         """Create a directory on Baidu Pan.
 
-        Returns True when the directory exists afterwards. The usual failure
-        is "already exists" (errno -8), so we verify with a lookup instead of
-        trusting the error text. Returns False only for a real failure so the
-        caller can decide whether it is safe to upload into it.
+        返回 True 表示目录事后存在；只有真的建不出来才返回 False。
+
+        ⚠️ 百度这里有个坑（2026-11-28 实测）：对**已经存在**的目录再调一次
+        create，它不报 errno=-8，而是**悄悄新建一个带时间戳的副本**——
+
+            POST /xpan/file?method=create  path=/sunc/cat2  isdir=1
+            → {"errno":0, "path":"/sunc/cat2_20261128_204122"}
+
+        以前每轮同步都会对 remote_base 和每个新目录调一次 create，云端于是
+        每轮堆一批空目录（`cat2_2026...`、`原素材1080p_2026...`，甚至叠成
+        `..._2026..._2026...`）。所以现在必须**先查存在性，确认没有才建**，
+        建完再核对返回的 path：被改名说明本来就在，删掉副本按成功处理。
         """
         remote_path = self.normalize_path(remote_path)
         if remote_path in self._created_dirs:
             return True
-        try:
-            # 建目录走的是 /file?method=create + isdir=1，参数必须放 **body**：
-            #   POST /rest/2.0/xpan/file?method=create&access_token=...
-            #   path=/a/b&isdir=1
-            # 以前写成 /create?method=create_dir，百度直接回 404 的 HTML 错误页，
-            # 被 _non_json_error 包装成「触发限流/风控」的警告——于是每个新目录
-            # 都要白白打一次会被判失败的请求，还让日志里全是假风控，掩盖真限流。
-            # 另外 block_list 不能带（哪怕空数组），带了会返回 errno=2。
-            await self._api_post("/file", {"method": "create"},
-                                 data={"path": remote_path, "isdir": 1})
-            self._created_dirs.add(remote_path)
-            return True
-        except Exception as e:
+
+        lock = self._dir_locks.setdefault(remote_path, asyncio.Lock())
+        async with lock:
+            # 抢到锁之后再查一次缓存：并发上传时前一个协程可能已经建好了。
+            if remote_path in self._created_dirs:
+                return True
+
+            # 1) 先确认是否已经存在。存在就别调 create，否则百度会造副本。
             try:
                 info = await self.get_file_info(remote_path)
-                if info is not None and info.is_dir:
+            except Exception:  # noqa: BLE001 - 查询失败就按「不存在」处理
+                info = None
+            if info is not None:
+                if info.is_dir:
                     self._created_dirs.add(remote_path)
                     return True
-            except Exception:
-                pass
-            logger.warning("create_directory(%s) failed: %s", remote_path, e)
-            return False
+                # 同名的是文件：目录建不出来，说清楚比让上传在各个分片上报错好。
+                logger.warning("create_directory(%s): 同名文件已存在，无法建目录",
+                               remote_path)
+                return False
+
+            try:
+                # 建目录走的是 /file?method=create + isdir=1，参数必须放 **body**：
+                #   POST /rest/2.0/xpan/file?method=create&access_token=...
+                #   path=/a/b&isdir=1
+                # 以前写成 /create?method=create_dir，百度直接回 404 的 HTML 错误页，
+                # 被 _non_json_error 包装成「触发限流/风控」的警告——于是每个新目录
+                # 都要白白打一次会被判失败的请求，还让日志里全是假风控，掩盖真限流。
+                # 另外 block_list 不能带（哪怕空数组），带了会返回 errno=2。
+                data = await self._api_post("/file", {"method": "create"},
+                                            data={"path": remote_path, "isdir": 1})
+            except Exception as e:
+                try:
+                    info = await self.get_file_info(remote_path)
+                    if info is not None and info.is_dir:
+                        self._created_dirs.add(remote_path)
+                        return True
+                except Exception:
+                    pass
+                logger.warning("create_directory(%s) failed: %s", remote_path, e)
+                return False
+
+            # 2) 核对百度实际建的路径。被改名 = 「原本就存在」，删掉这个副本。
+            created = str(data.get("path") or data.get("name") or "")
+            if created and self.normalize_path(created) != remote_path:
+                logger.info("create_directory(%s): 目录已存在，百度返回了副本 %s，已清理",
+                            remote_path, created)
+                try:
+                    await self.delete_file(created)
+                except Exception as e:  # noqa: BLE001 - 删不掉也不能让上传失败
+                    logger.warning("清理百度自动改名产生的副本 %s 失败：%s", created, e)
+            self._created_dirs.add(remote_path)
+            return True
 
     @staticmethod
     def get_oauth_tool_url() -> str:
