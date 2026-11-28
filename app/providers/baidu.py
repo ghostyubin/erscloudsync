@@ -116,6 +116,18 @@ EMPTY_FILE_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 _UPLOAD_SERVER_CACHE: dict = {"base": "", "at": 0.0, "token": ""}
 
 
+def _sync_transfer_progress(transfer, total: int, file_size: int) -> None:
+    """把内部分片计数写回界面那份计数，允许「倒退」。
+
+    重试时 state["total"] 会退回失败的字节数，界面上的 transferred 必须
+    跟着退。只写 min() 不写退，字节数就再也下不来：最后一片超时重试的
+    那 15 秒里，界面会停在 100% 并显示「分片已发完」。
+    """
+    if transfer is not None:
+        transfer.transferred = max(0, min(total, file_size))
+
+
+
 async def run_with_abort(make_coro, abort, message: str):
     """跑一个请求协程，同时盯着用户的取消信号，谁先完成算谁。
 
@@ -794,8 +806,10 @@ class BaiduProvider(CloudProvider):
                 # 实际推给网盘的字节：这里记，重试时 on_retry 只回退 UI 计数，
                 # 不回退这一笔 —— 失败那一轮真发出去了，白传也要算进去。
                 traffic.add_sent("upload", delta)
+                _sync_transfer_progress(_transfer, state["total"], file_size)
                 if _transfer is not None:
-                    _transfer.transferred = min(state["total"], file_size)
+                    # 有新字节在动了，说明重试已经重新开始发。
+                    _transfer.phase = "transferring"
             return cb
 
         async def upload_block_with_retry(idx: int, block_data: bytes,
@@ -806,6 +820,14 @@ class BaiduProvider(CloudProvider):
                 # re-adds it instead of double counting.
                 state["total"] -= written[idx]
                 written[idx] = 0
+                # 界面上那份计数也要一起退。否则最后一片「字节发完、回执超时」
+                # 时 transferred 已经顶到 file_size，接下来这 15 秒的退避里
+                # 界面一直钉在 100% 并显示「等待云端确认 · 分片已发完」——
+                # 看着像云端合并不动，其实是在等重试（实测 create 只用 0.8s）。
+                _sync_transfer_progress(_transfer, state["total"], file_size)
+                # 退避这 15 秒里界面要说「等待重试」，别既不涨也不动。
+                if _transfer is not None:
+                    _transfer.phase = "retrying"
 
             await retry_async(
                 lambda: self._upload_block_once(
@@ -852,6 +874,7 @@ class BaiduProvider(CloudProvider):
                 upload_base = PCS_API_BASE
                 state["total"] -= written[0]
                 written[0] = 0
+                _sync_transfer_progress(_transfer, state["total"], file_size)
 
         # Bounded worker pool. Each worker opens its own file handle so no
         # handle is ever seeked from two coroutines at once, and memory stays
@@ -953,8 +976,20 @@ class BaiduProvider(CloudProvider):
 
             return await run_with_abort(_do, abort, "合并请求已取消")
 
-        return await retry_async(
-            do_create, what=f"create {os.path.basename(remote_path)}")
+        # 「等待云端确认」停了多久，日志里要能看出来：create 正常 1s
+        # （含冷连接实测 0.8~1.1s），超过 5s 就得记一笔，否则下次再有人
+        # 问「这一段为什么十几秒」，又只能靠猜。
+        create_started = time.time()
+        try:
+            return await retry_async(
+                do_create, what=f"create {os.path.basename(remote_path)}")
+        finally:
+            cost = time.time() - create_started
+            if cost >= 5:
+                logger.warning(
+                    "create %s 用了 %.1fs（%d 个分片 %.1fMB）",
+                    os.path.basename(remote_path), cost, num_blocks,
+                    file_size / 1048576)
 
     async def download_file(self, remote_path: str, local_path: str,
                             progress_callback=None, abort=None) -> bool:

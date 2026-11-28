@@ -377,6 +377,9 @@ const App = {
                 // 这时候还写「上传中」会让人以为程序卡死。百度限流时这一步
                 // 能被吊到超时，所以必须把真实状态说出来。
                 const finalizing = t.phase === 'finalizing';
+                // 分片失败正在退避重试：字节数已经退回去了，进度条会往回跳。
+                // 不说明白就像「卡住 + 进度倒退」，所以单独一个状态。
+                const retrying = t.phase === 'retrying';
                 const isUpload = t.action !== 'download';
                 // 已经点过「跳过」、正在等后端断流：立刻给出反馈，别让按钮
                 // 看起来没反应（真正断流要等到下一次请求被取消）。
@@ -396,16 +399,21 @@ const App = {
                 }
                 const statusText = skipping
                     ? '取消中…'
-                    : (finalizing
-                        ? (isUpload ? '等待云端确认' : '收尾中')
-                        : `${actionName}中`);
+                    : (retrying
+                        ? '网络抖动 · 等待重试'
+                        : (finalizing
+                            ? (isUpload ? '等待云端确认' : '收尾中')
+                            : `${actionName}中`));
                 const sizeText = skipping
                     ? `${this.formatSize(t.file_size)} · 已断开连接`
-                    : (finalizing
-                        ? `${this.formatSize(t.file_size)} · `
-                          + (isUpload ? '分片已发完' : '数据已收完')
-                          + (waited > 0 ? ` · ${waited}s` : '')
-                        : `${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}`);
+                    : (retrying
+                        ? `${this.formatSize(t.transferred)} / `
+                          + `${this.formatSize(t.file_size)} · 分片重传中`
+                        : (finalizing
+                            ? `${this.formatSize(t.file_size)} · `
+                              + (isUpload ? '分片已发完' : '数据已收完')
+                              + (waited > 0 ? ` · ${waited}s` : '')
+                            : `${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}`));
 
                 return `
                     <div class="transfer-widget">
@@ -428,8 +436,8 @@ const App = {
                                 <span class="transfer-size">${sizeText}</span>
                             </div>
                             <div class="transfer-right-info">
-                                <span class="transfer-speed">${(finalizing || skipping) ? '—' : this.formatSpeed(fileSpeed)}</span>
-                                <span class="dir-tag ${dirTagClass}">${skipping ? '取消' : (finalizing ? (isUpload ? '合并' : '校验') : actionName)}</span>
+                                <span class="transfer-speed">${(finalizing || retrying || skipping) ? '—' : this.formatSpeed(fileSpeed)}</span>
+                                <span class="dir-tag ${dirTagClass}">${skipping ? '取消' : (retrying ? '重试' : (finalizing ? (isUpload ? '合并' : '校验') : actionName))}</span>
                             </div>
                         </div>
                     </div>`;

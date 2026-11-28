@@ -71,7 +71,11 @@ def _transfers_with_speed(progress) -> list:
         # 的 finalizing 标记还没打上 —— 于是界面在 100% 上写「上传中、速度
         # 0」，看起来就是卡死。所以这里按字节判定：只要没有新字节可发、
         # 还有回执没回来，就是 finalizing。
-        if phase != "finalizing" and t.file_size > 0 and t.transferred >= t.file_size:
+        # 但 provider 明确报告的 retrying / finalizing 优先级更高：分片失败重试
+        # 时字节数刚被退回去，其余分片也可能已经顶到 file_size，按字节猜会把
+        # 「等待重试」算成「分片已发完」。
+        if (phase not in ("finalizing", "retrying")
+                and t.file_size > 0 and t.transferred >= t.file_size):
             phase = "finalizing"
         out.append({
             "transfer_id": t.transfer_id,
