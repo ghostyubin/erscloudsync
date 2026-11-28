@@ -2706,6 +2706,19 @@ const App = {
             ? md : `${d.getFullYear()}年${md}`;
     },
 
+    /* Elapsed seconds → 「12.3s」/「1m05s」. Under ten seconds one decimal is
+       useful (a 3.2s file and a 9.7s file feel different); above that the
+       decimal is noise. */
+    _formatDuration(sec) {
+        const s = Number(sec) || 0;
+        if (s <= 0) return '';
+        if (s < 10) return `${s.toFixed(1)}s`;
+        if (s < 60) return `${Math.round(s)}s`;
+        const m = Math.floor(s / 60);
+        const rest = Math.round(s % 60);
+        return `${m}m${String(rest).padStart(2, '0')}s`;
+    },
+
     _renderRecordRow(r) {
         const action = r.action || '';
         const isDelete = action.indexOf('delete') === 0;
@@ -2755,6 +2768,10 @@ const App = {
                         ${failed ? `<span class="rec-fail" title="${this.escape(r.error || '')}">失败${(r.retry_count || 0) > 0 ? ` ×${(r.retry_count || 0) + 1}` : ''}</span>`
                                  : (skipped ? `<span class="rec-skip" title="${this.escape(r.error || '')}">已跳过</span>`
                                             : `<span class="rec-status-ok">成功</span>`)}
+                        ${(() => {
+                            const dur = this._formatDuration(r.duration);
+                            return dur ? `<span class="rec-dur">· 用时 ${dur}</span>` : '';
+                        })()}
                     </div>
                 </div>
                 <div class="rec-actions">

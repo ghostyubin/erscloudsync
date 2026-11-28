@@ -30,6 +30,10 @@ _RECORDS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS sync_records (
     status TEXT NOT NULL DEFAULT 'success'
         CHECK(status IN ('success', 'failed', 'skipped')),
     error TEXT DEFAULT '',
+    -- Seconds this file actually took (encrypt + transfer + finalize).
+    -- 0 means "not recorded" (rows written by older versions, and deletes,
+    -- which are instant and would only add noise to the panel).
+    duration REAL DEFAULT 0,
     -- How many times this same failure has been seen. A file that keeps
     -- failing is updated in place instead of inserting one row per retry,
     -- so a permanently broken file can no longer flood the panel.
@@ -241,6 +245,7 @@ async def init_db():
         # database that already has it.
         for stmt in (
             "ALTER TABLE sync_records ADD COLUMN retry_count INTEGER DEFAULT 0",
+            "ALTER TABLE sync_records ADD COLUMN duration REAL DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN enc_enabled INTEGER DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN enc_wrapped TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN enc_key_id INTEGER DEFAULT 0",
@@ -289,10 +294,11 @@ async def _migrate_records_status(db):
         {_RECORDS_TABLE_SQL};
         INSERT INTO sync_records (id, task_id, task_name, connection, action,
                                   file_name, source, target, file_size,
-                                  status, error, retry_count, created_at)
+                                  status, error, duration, retry_count, created_at)
             SELECT id, task_id, task_name, connection, action,
                    file_name, source, target, file_size,
-                   status, error, COALESCE(retry_count, 0), created_at
+                   status, error, COALESCE(duration, 0),
+                   COALESCE(retry_count, 0), created_at
               FROM sync_records_old;
         DROP TABLE sync_records_old;
         CREATE INDEX IF NOT EXISTS idx_sync_records_time ON sync_records(created_at);
@@ -672,7 +678,7 @@ async def db_add_record(task_id: int, action: str, *,
                         task_name: str = "", connection: str = "",
                         file_name: str = "", source: str = "", target: str = "",
                         file_size: int = 0, status: str = "success",
-                        error: str = ""):
+                        error: str = "", duration: float = 0):
     """Record a file that was uploaded, downloaded or deleted."""
     global _record_writes
     async with aiosqlite.connect(str(DB_PATH)) as db:
@@ -697,10 +703,11 @@ async def db_add_record(task_id: int, action: str, *,
                 await db.execute(
                     """UPDATE sync_records
                        SET error = ?,
+                           duration = ?,
                            retry_count = COALESCE(retry_count, 0) + ?,
                            created_at = strftime('%s','now')
                        WHERE id = ?""",
-                    (error or "", bump, existing[0]),
+                    (error or "", float(duration or 0), bump, existing[0]),
                 )
                 await db.commit()
                 return
@@ -720,10 +727,11 @@ async def db_add_record(task_id: int, action: str, *,
         await db.execute(
             """INSERT INTO sync_records
                (task_id, task_name, connection, action, file_name,
-                source, target, file_size, status, error)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                source, target, file_size, status, error, duration)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (task_id, task_name, connection, action, file_name,
-             source, target, int(file_size or 0), status, error or ""),
+             source, target, int(file_size or 0), status, error or "",
+             float(duration or 0)),
         )
         _record_writes += 1
         if _record_writes % _RECORD_TRIM_EVERY == 0:

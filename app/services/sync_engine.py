@@ -167,7 +167,8 @@ logger = logging.getLogger(__name__)
 
 async def _add_record(ctx: Optional[dict], action: str, source: str,
                       target: str, file_size: int = 0,
-                      status: str = "success", error: str = "") -> None:
+                      status: str = "success", error: str = "",
+                      duration: float = 0) -> None:
     """Write one row to sync_records.
 
     Deliberately best-effort: the history panel is a convenience, so a failed
@@ -185,6 +186,7 @@ async def _add_record(ctx: Optional[dict], action: str, source: str,
             file_size=file_size,
             status=status,
             error=error,
+            duration=duration,
         )
     except Exception:  # noqa: BLE001
         logger.debug("Could not write sync record for %s", target, exc_info=True)
@@ -927,6 +929,10 @@ class SyncEngine:
                                                 f"加密失败：{exc}")
                             raise
                         upload_src = staged or op.local_path
+                        # 计时从这里开始：加密（上面那步）算在这一次同步里，
+                        # 但「上传用时」应该只含真正发数据的部分，否则大文件
+                        # 加密慢会让面板上的秒数看起来像网络问题。
+                        xfer_started = time.time()
                         try:
                             await retry_async(
                                 lambda: provider.upload_file(
@@ -968,7 +974,8 @@ class SyncEngine:
                         await db.db_add_log(task_id, "upload", op.remote_path,
                             f"Uploaded {op.local_path}")
                         await _add_record(record_ctx, "upload", op.local_path,
-                                          op.remote_path, file_size)
+                                          op.remote_path, file_size,
+                                          duration=time.time() - xfer_started)
                         try:
                             await db.db_clear_failure(
                                 task_id, cls._rel_path(op.local_path, local_base))
@@ -1024,6 +1031,7 @@ class SyncEngine:
                         # 先下到中转文件：文件名不变，所以要读文件头的魔数才能
                         # 判断是不是密文；顺带保证解密失败时不会把目标文件写坏。
                         staged = op.local_path + crypto.SUFFIX_CIPHER
+                        xfer_started = time.time()
                         try:
                             await retry_async(
                                 lambda: provider.download_file(
@@ -1047,7 +1055,8 @@ class SyncEngine:
                         await db.db_add_log(task_id, "download", op.remote_path,
                             f"Downloaded to {op.local_path}")
                         await _add_record(record_ctx, "download", op.remote_path,
-                                          op.local_path, done_size)
+                                          op.local_path, done_size,
+                                          duration=time.time() - xfer_started)
                         try:
                             await db.db_clear_failure(
                                 task_id, cls._rel_path(op.remote_path, remote_base))

@@ -1967,6 +1967,16 @@ body {
   flex-shrink: 0;
 }
 
+/* Elapsed time after 「成功」. Deliberately not bold and not green: it is
+   supporting detail, and a wall of green numbers made the row hard to scan. */
+.rec-dur {
+  color: var(--text-muted);
+  font-weight: 500;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
 .records-more {
   display: block;
   width: 100%;
