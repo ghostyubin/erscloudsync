@@ -20,7 +20,7 @@ from app import database as db
 from app.config import LOCAL_SYNC_ROOT, DOWNLOAD_DIR, SYNC_CONCURRENCY
 from app.services import crypto
 from app.services.notify import notifier
-from app.services.retry import retry_async
+from app.services.retry import retry_async, TransferAborted
 from app.services.traffic import traffic
 from app.utils.helpers import get_provider
 
@@ -200,6 +200,12 @@ class SyncEngine:
     _stop_requested: set[int] = set()
     # Cancelled transfers: {task_id: set(transfer_id, ...)}
     _cancelled_transfers: dict[int, set[int]] = {}
+    # Per-transfer abort events: {task_id: {transfer_id: asyncio.Event}}.
+    # 光有上面那个 set 不够：它只在「一个分片传完」时才被回调看到，而百度
+    # 限流时最后一片能把连接吊住 90 秒——用户点了跳过/暂停，界面要等一分半
+    # 才有反应，看起来就是「点了没用」。provider 拿这个 Event 去 race 正在
+    # 进行的那一条请求，置位即刻取消，通常 1 秒内就断。
+    _transfer_aborts: dict[int, dict[int, asyncio.Event]] = {}
     # Per-transfer speed sampling: {task_id: {transfer_id: (bytes, time)}}
     # Sampled on each API call to compute per-file speed without relying
     # on the frontend's polling delta (frontend state is unreliable when
@@ -300,6 +306,10 @@ class SyncEngine:
     def request_stop(cls, task_id: int):
         """Request a running sync to stop after current operations."""
         cls._stop_requested.add(task_id)
+        # 暂停要立刻生效：连正在传的那一片一起断掉，不然 4 个并发文件各传
+        # 完手里这一片才退出，用户看到的是「点了暂停还在传」。
+        for ev in cls._transfer_aborts.get(task_id, {}).values():
+            ev.set()
 
     @classmethod
     def is_stop_requested(cls, task_id: int) -> bool:
@@ -311,6 +321,23 @@ class SyncEngine:
         if task_id not in cls._cancelled_transfers:
             cls._cancelled_transfers[task_id] = set()
         cls._cancelled_transfers[task_id].add(transfer_id)
+        ev = cls._transfer_aborts.get(task_id, {}).get(transfer_id)
+        if ev is not None:
+            ev.set()
+
+    @classmethod
+    def _register_abort(cls, task_id: int, transfer_id: int) -> asyncio.Event:
+        """Register an abort event for one transfer; set it if already asked."""
+        ev = asyncio.Event()
+        cls._transfer_aborts.setdefault(task_id, {})[transfer_id] = ev
+        if (cls.is_transfer_cancelled(task_id, transfer_id)
+                or cls.is_stop_requested(task_id)):
+            ev.set()
+        return ev
+
+    @classmethod
+    def _unregister_abort(cls, task_id: int, transfer_id: int) -> None:
+        cls._transfer_aborts.get(task_id, {}).pop(transfer_id, None)
 
     @classmethod
     def is_transfer_cancelled(cls, task_id: int, transfer_id: int) -> bool:
@@ -503,6 +530,11 @@ class SyncEngine:
                                  exc_info=True)
 
             async def _run_one(op: SyncOperation):
+                # 已经点了暂停：排队的操作直接丢掉，不调 _execute_op，也不
+                # 计入 skipped。否则一次 3000 个文件的队列会在暂停后瞬间
+                # 冒出 3000 条「跳过」，把用户真正跳过的文件淹掉。
+                if cls.is_stop_requested(task_id):
+                    return "stopped"
                 try:
                     result = await cls._execute_op(
                         op, provider, task_id, semaphore, progress,
@@ -525,6 +557,23 @@ class SyncEngine:
                 *[_run_one(op) for op in work_ops],
                 return_exceptions=True
             )
+
+            # 暂停：本轮到此为止。任务状态是暂停接口写的 `paused`，这里如果
+            # 再走「Success」分支盖一次 `success`，界面就变成「刚同步完成」，
+            # 用户会以为暂停没生效。
+            if cls.is_stop_requested(task_id):
+                await db.db_update_history(history_id,
+                    status="paused",
+                    end_time=time.time(),
+                    files_synced=progress.processed_files,
+                    files_failed=progress.failed_files,
+                    files_skipped=progress.skipped_files + progress.noop_files,
+                    bytes_transferred=progress.transferred_bytes)
+                await db.db_add_log(task_id, "info", detail=(
+                    f"Sync paused: {progress.processed_files} synced, "
+                    f"{progress.skipped_files} skipped, "
+                    f"{progress.noop_files} unchanged"))
+                return
 
             # Update sync state
             await cls._update_sync_state(task_id, local_map, remote_map, local_base, remote_base)
@@ -593,6 +642,7 @@ class SyncEngine:
             cls._running_tasks.discard(task_id)
             cls._stop_requested.discard(task_id)
             cls._cancelled_transfers.pop(task_id, None)
+            cls._transfer_aborts.pop(task_id, None)
             cls._transfer_samples.pop(task_id, None)
             try:
                 await provider.close()
@@ -810,7 +860,9 @@ class SyncEngine:
         async with semaphore:
             # Check if stop was requested (e.g. user paused the task)
             if task_id in cls._stop_requested:
-                return "skipped"
+                # 暂停后排队里的操作：直接丢弃，不计 skipped —— 一次 3000
+                # 个文件的队列会在暂停瞬间冒出 3000 条「跳过」。
+                return "stopped"
 
             if op.action == SyncAction.SKIP:
                 return "skipped"
@@ -835,6 +887,7 @@ class SyncEngine:
                         started_at=time.time(),
                     )
                     progress.active_transfers[transfer_id] = transfer
+                    abort = cls._register_abort(task_id, transfer_id)
 
                     # Ensure remote directory exists
                     remote_dir = provider.parent_path(op.remote_path)
@@ -880,7 +933,7 @@ class SyncEngine:
                                     upload_src, op.remote_path,
                                     progress_callback=cls._make_callback(
                                         progress, transfer_id, task_id),
-                                    _transfer=transfer),
+                                    _transfer=transfer, abort=abort),
                                 what=f"upload {os.path.basename(op.local_path)}",
                                 on_retry=_reset_progress,
                             )
@@ -933,6 +986,7 @@ class SyncEngine:
                         return "success"
                     finally:
                         progress.active_transfers.pop(transfer_id, None)
+                        cls._unregister_abort(task_id, transfer_id)
 
                 elif op.action == SyncAction.DOWNLOAD:
                     file_size = op.file_info.size if op.file_info else 0
@@ -946,6 +1000,7 @@ class SyncEngine:
                         started_at=time.time(),
                     )
                     progress.active_transfers[transfer_id] = transfer
+                    abort = cls._register_abort(task_id, transfer_id)
 
                     # Ensure local directory exists
                     local_dir = os.path.dirname(op.local_path)
@@ -970,7 +1025,8 @@ class SyncEngine:
                                 lambda: provider.download_file(
                                     op.remote_path, staged,
                                     progress_callback=cls._make_callback(
-                                        progress, transfer_id, task_id)),
+                                        progress, transfer_id, task_id),
+                                    abort=abort),
                                 what=f"download {os.path.basename(op.remote_path)}",
                                 on_retry=_reset_progress,
                             )
@@ -1011,6 +1067,7 @@ class SyncEngine:
                         return "success"
                     finally:
                         progress.active_transfers.pop(transfer_id, None)
+                        cls._unregister_abort(task_id, transfer_id)
 
                 elif op.action == SyncAction.DELETE_LOCAL:
                     size = 0
@@ -1035,6 +1092,12 @@ class SyncEngine:
                                       op.file_info.size if op.file_info else 0)
                     return "success"
 
+            except TransferAborted as e:
+                # 用户点了「跳过」或「暂停」：不是失败，只是这个文件不传了。
+                # 记 skipped 而不是 failed，否则下一轮还会按失败退避重试它。
+                await db.db_add_log(task_id, "skip", op.remote_path or op.local_path,
+                    f"Cancelled by user: {e}")
+                return "skipped"
             except asyncio.CancelledError as e:
                 # Transfer was cancelled (by user or by stop request)
                 await db.db_add_log(task_id, "skip", op.remote_path or op.local_path,
@@ -1118,39 +1181,47 @@ class SyncEngine:
         real-time cycles that are allowed to start before a big copy has
         settled — a partially written photo would otherwise be uploaded and
         then re-uploaded once it is complete.
+
+        os.walk + stat 是纯阻塞调用。放在事件循环里，一个几千文件的目录每次
+        扫描都会把整个事件循环按住几百毫秒到几秒——这期间所有 HTTP 请求（包括
+        用户刚点的「跳过」「暂停」）都排在后面。丢进线程池，扫描期间 UI 照常
+        响应。
         """
-        result = []
-        cutoff = (time.time() - write_grace) if write_grace > 0 else 0.0
-        for root, dirs, files in os.walk(base_path):
-            for filename in files:
-                full_path = os.path.join(root, filename)
-                rel_path = os.path.relpath(full_path, base_path)
-                rel_path = "/" + rel_path.replace(os.sep, "/")
+        def _walk() -> list[FileInfo]:
+            result = []
+            cutoff = (time.time() - write_grace) if write_grace > 0 else 0.0
+            for root, dirs, files in os.walk(base_path):
+                for filename in files:
+                    full_path = os.path.join(root, filename)
+                    rel_path = os.path.relpath(full_path, base_path)
+                    rel_path = "/" + rel_path.replace(os.sep, "/")
 
-                # Apply filters
-                if any(fnmatch.fnmatch(filename, pat) for pat in DEFAULT_EXCLUDE_PATTERNS):
-                    continue
-                if exclude and any(fnmatch.fnmatch(filename, pat) for pat in exclude):
-                    continue
-                if include and not any(fnmatch.fnmatch(filename, pat) for pat in include):
-                    continue
-
-                try:
-                    stat = os.stat(full_path)
-                    if max_size and stat.st_size > max_size:
+                    # Apply filters
+                    if any(fnmatch.fnmatch(filename, pat) for pat in DEFAULT_EXCLUDE_PATTERNS):
                         continue
-                    if cutoff and stat.st_mtime > cutoff:
-                        continue  # still being written
-                    result.append(FileInfo(
-                        path=full_path,
-                        name=filename,
-                        is_dir=False,
-                        size=stat.st_size,
-                        modify_time=stat.st_mtime,
-                    ))
-                except OSError:
-                    continue
-        return result
+                    if exclude and any(fnmatch.fnmatch(filename, pat) for pat in exclude):
+                        continue
+                    if include and not any(fnmatch.fnmatch(filename, pat) for pat in include):
+                        continue
+
+                    try:
+                        stat = os.stat(full_path)
+                        if max_size and stat.st_size > max_size:
+                            continue
+                        if cutoff and stat.st_mtime > cutoff:
+                            continue  # still being written
+                        result.append(FileInfo(
+                            path=full_path,
+                            name=filename,
+                            is_dir=False,
+                            size=stat.st_size,
+                            modify_time=stat.st_mtime,
+                        ))
+                    except OSError:
+                        continue
+            return result
+
+        return await asyncio.to_thread(_walk)
 
     @classmethod
     async def _update_sync_state(cls, task_id: int, local_map: dict,

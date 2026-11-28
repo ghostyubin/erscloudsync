@@ -64,6 +64,15 @@ def _transfers_with_speed(progress) -> list:
                 if delta > 0:
                     speed = delta / dt
         samples[t.transfer_id] = (t.transferred, now)
+        phase = getattr(t, "phase", "transferring")
+        # 字节「已经全部写进 socket」和「云端已经收下」是两件事。最后一片
+        # 写进发送缓冲后 transferred 就等于 file_size，界面立刻跑到 100%，
+        # 但那时还在等这一片的响应（百度限流时能吊满 90s），provider 那边
+        # 的 finalizing 标记还没打上 —— 于是界面在 100% 上写「上传中、速度
+        # 0」，看起来就是卡死。所以这里按字节判定：只要没有新字节可发、
+        # 还有回执没回来，就是 finalizing。
+        if phase != "finalizing" and t.file_size > 0 and t.transferred >= t.file_size:
+            phase = "finalizing"
         out.append({
             "transfer_id": t.transfer_id,
             "file_path": t.file_path,
@@ -71,9 +80,9 @@ def _transfers_with_speed(progress) -> list:
             "file_size": t.file_size,
             "transferred": t.transferred,
             "speed": speed,
-            # "finalizing" = 分片发完了，正在等云端合并；字节已经到 100%，
-            # 前端要据此换文案，否则看着像卡死。
-            "phase": getattr(t, "phase", "transferring"),
+            # "finalizing" = 字节发完了，正在等分片回执 / 云端合并；字节已经
+            # 到 100%，前端要据此换文案，否则看着像卡死。
+            "phase": phase,
         })
     # Drop samples for transfers that ended so the dict doesn't grow
     # unbounded across sync runs.

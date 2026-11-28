@@ -15,6 +15,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
+from app.services.retry import TransferAborted
 from app.services.traffic import traffic
 
 # API endpoints
@@ -234,12 +235,20 @@ class Provider115(CloudProvider):
         return None
 
     async def upload_file(self, local_path: str, remote_path: str,
-                          progress_callback=None, _transfer=None) -> bool:
-        """Upload a local file to 115."""
+                          progress_callback=None, _transfer=None,
+                          abort=None) -> bool:
+        """Upload a local file to 115.
+
+        ``abort`` 只做「开始前已经取消」的判断：115 的上传是一整条
+        multipart 请求，中途取消会把半截文件留在服务端，得不偿失。
+        """
         remote_path = self.normalize_path(remote_path)
         parent_path = self.parent_path(remote_path)
         filename = self.basename(remote_path)
         file_size = os.path.getsize(local_path)
+
+        if abort is not None and abort.is_set():
+            raise TransferAborted("上传已取消")
 
         if progress_callback:
             await progress_callback(0, file_size)
@@ -330,7 +339,7 @@ class Provider115(CloudProvider):
         return sha1.hexdigest().upper()
 
     async def download_file(self, remote_path: str, local_path: str,
-                            progress_callback=None) -> bool:
+                            progress_callback=None, abort=None) -> bool:
         """Download a file from 115."""
         info = await self.get_file_info(remote_path)
         if not info:
@@ -371,6 +380,8 @@ class Provider115(CloudProvider):
             try:
                 with open(tmp_path, "wb") as f:
                     async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_SIZE):
+                        if abort is not None and abort.is_set():
+                            raise TransferAborted("下载已取消")
                         f.write(chunk)
                         downloaded += len(chunk)
                         traffic.add_sent("download", len(chunk))

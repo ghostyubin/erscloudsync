@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 
 from app.providers.base import CloudProvider, FileInfo, AuthResult, ProgressReader
 from app.config import BAIDU_APP_KEY, BAIDU_APP_SECRET, BAIDU_REDIRECT_URI, BAIDU_DEFAULT_APP_KEY, BAIDU_DEFAULT_APP_SECRET, BAIDU_OAUTH_TOOL_URL, UPLOAD_CONCURRENCY, BAIDU_DYNAMIC_UPLOAD, BLOCK_UPLOAD_TIMEOUT
-from app.services.retry import retry_async, PermanentError
+from app.services.retry import retry_async, PermanentError, TransferAborted
 from app.services.traffic import traffic
 from app import database as db
 
@@ -114,6 +114,38 @@ EMPTY_FILE_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 
 # 动态域名缓存。key 里带 token 前缀，换号/刷新 token 后不会复用错域名。
 _UPLOAD_SERVER_CACHE: dict = {"base": "", "at": 0.0, "token": ""}
+
+
+async def run_with_abort(make_coro, abort, message: str):
+    """跑一个请求协程，同时盯着用户的取消信号，谁先完成算谁。
+
+    百度限流时不会回 4xx，而是把连接一直吊着（sock_read 要 90s 才超时）。
+    用户点了「跳过」或「暂停」以后，如果只能等这次请求自己结束，界面看着
+    就是点了没反应。这里在 abort 置位的瞬间把请求任务 cancel 掉，连接随之
+    关闭，取消延迟从「最长 90 秒」降到「一次事件循环」。
+    """
+    if abort is None:
+        return await make_coro()
+
+    task = asyncio.create_task(make_coro())
+    waiter = asyncio.create_task(abort.wait())
+    try:
+        await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        # 自己被取消（外层 gather 中断等）：别把请求任务留成孤儿。
+        task.cancel()
+        waiter.cancel()
+        raise
+    waiter.cancel()
+    # 请求已经结束就按它的结果走（哪怕取消信号同时也到了）。
+    if task.done():
+        return task.result()
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        pass
+    raise TransferAborted(message)
 
 
 def block_size_for(file_size: int) -> Optional[int]:
@@ -462,10 +494,14 @@ class BaiduProvider(CloudProvider):
             return None
 
     async def upload_file(self, local_path: str, remote_path: str,
-                          progress_callback=None, _transfer=None) -> bool:
+                          progress_callback=None, _transfer=None,
+                          abort=None) -> bool:
         """Upload a local file to Baidu Pan.
 
         Uses simple upload for small files and chunked upload for large files.
+
+        ``abort``（asyncio.Event）由同步引擎传入：用户点「跳过」或「暂停」
+        时它会被置位，正在飞的那一条分片请求立刻取消，而不是等超时。
         """
         remote_path = self.normalize_path(remote_path)
         file_size = os.path.getsize(local_path)
@@ -483,9 +519,9 @@ class BaiduProvider(CloudProvider):
         # endpoint works with the current credentials, while the legacy
         # /pcs/file simple upload endpoint returns "file is not authorized".
         if file_size <= MAX_SIMPLE_UPLOAD_SIZE:
-            success = await self._simple_upload(local_path, remote_path, progress_callback, _transfer=_transfer)
+            success = await self._simple_upload(local_path, remote_path, progress_callback, _transfer=_transfer, abort=abort)
         else:
-            success = await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer)
+            success = await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer, abort=abort)
 
         if success and progress_callback:
             await progress_callback(file_size, file_size)
@@ -532,7 +568,8 @@ class BaiduProvider(CloudProvider):
         return md5_full.hexdigest(), md5_slice.hexdigest()
 
     async def _simple_upload(self, local_path: str, remote_path: str,
-                             progress_callback=None, _transfer=None) -> bool:
+                             progress_callback=None, _transfer=None,
+                             abort=None) -> bool:
         """Upload a small file using the chunked flow (single block).
 
         The legacy /pcs/file simple upload endpoint returns
@@ -541,7 +578,7 @@ class BaiduProvider(CloudProvider):
         but with just one block.
         """
         file_size = os.path.getsize(local_path)
-        return await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer)
+        return await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer, abort=abort)
 
     async def _locate_upload_server(self, remote_path: str,
                                     uploadid: str) -> str:
@@ -591,7 +628,8 @@ class BaiduProvider(CloudProvider):
     async def _upload_block_once(self, session, upload_base: str,
                                   remote_path: str, uploadid: str, idx: int,
                                   block_data: bytes, on_progress,
-                                  use_put: bool, probe: bool = False) -> None:
+                                  use_put: bool, probe: bool = False,
+                                  abort=None) -> None:
         """上传一个分片（单次尝试，重试由调用方负责）。
 
         ``use_put=True`` 时把裸字节 PUT 到 ``superfile2``；否则退回
@@ -599,6 +637,10 @@ class BaiduProvider(CloudProvider):
 
         ``probe=True`` 表示这是决定传输方式的试传：PUT 被拒要立刻抛出
         ``_PutNotSupported``（不重试），好让调用方回退到 POST。
+
+        ``abort``（asyncio.Event）非空时，请求和「取消信号」赛跑：用户点
+        跳过/暂停，正在传的这一片立刻断开连接。百度限流时不回 4xx，而是把
+        连接吊住，光靠 sock_read 超时要等 90 秒。
         """
         part_params = {
             "method": "upload",
@@ -629,34 +671,41 @@ class BaiduProvider(CloudProvider):
             request = session.post(url, params=part_params, data=form,
                                    timeout=block_timeout)
 
-        async with request as resp:
-            # /pcs/superfile2 sometimes returns text/html Content-Type for JSON
-            text = await resp.text()
-            if not text.strip():
-                if use_put and probe:
-                    raise _PutNotSupported(
-                        f"分片 {idx} PUT 返回空响应（HTTP {resp.status}），"
-                        f"该接口可能只接受 multipart POST")
-                raise RuntimeError(
-                    f"分片 {idx} 上传返回空响应（HTTP {resp.status}）")
-            try:
-                data = json.loads(text)
-            except json.JSONDecodeError:
-                # PUT 被当成非法请求时，百度常直接回一个 HTML 错误页
-                if use_put and probe and resp.status in (400, 403, 404, 405, 501):
-                    raise _PutNotSupported(
-                        f"分片 {idx} PUT 被拒（HTTP {resp.status}）")
-                raise _non_json_error(f"分片 {idx} 上传返回非 JSON", text)
-            if data.get("error_code"):
-                raise RuntimeError(f"Block {idx} upload failed: {data}")
-            # /pcs/superfile2 returns {"md5": "..."} on success
-            if not data.get("md5"):
-                raise RuntimeError(
-                    f"Block {idx} upload no md5 in response: {data}")
+        async def _do_request() -> None:
+            async with request as resp:
+                # /pcs/superfile2 sometimes returns text/html for JSON
+                text = await resp.text()
+                if not text.strip():
+                    if use_put and probe:
+                        raise _PutNotSupported(
+                            f"分片 {idx} PUT 返回空响应（HTTP {resp.status}），"
+                            f"该接口可能只接受 multipart POST")
+                    raise RuntimeError(
+                        f"分片 {idx} 上传返回空响应（HTTP {resp.status}）")
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    # PUT 被当成非法请求时，百度常直接回一个 HTML 错误页
+                    if use_put and probe and resp.status in (400, 403, 404, 405, 501):
+                        raise _PutNotSupported(
+                            f"分片 {idx} PUT 被拒（HTTP {resp.status}）")
+                    raise _non_json_error(f"分片 {idx} 上传返回非 JSON", text)
+                if data.get("error_code"):
+                    raise RuntimeError(f"Block {idx} upload failed: {data}")
+                # /pcs/superfile2 returns {"md5": "..."} on success
+                if not data.get("md5"):
+                    raise RuntimeError(
+                        f"Block {idx} upload no md5 in response: {data}")
+
+        if abort is None:
+            await _do_request()
+            return
+
+        await run_with_abort(_do_request, abort, f"分片 {idx} 上传已取消")
 
     async def _chunked_upload(self, local_path: str, remote_path: str,
                                file_size: int, progress_callback=None,
-                               _transfer=None) -> bool:
+                               _transfer=None, abort=None) -> bool:
         """Upload a large file using the precreate/upload/create flow."""
         # 分片大小按文件大小分档，保证片数 <= MAX_BLOCK_COUNT。
         # 切不下就直接抛可读错误：绝不先白传 8GiB 再让第 2049 片报 31299。
@@ -757,7 +806,8 @@ class BaiduProvider(CloudProvider):
             await retry_async(
                 lambda: self._upload_block_once(
                     session, upload_base, remote_path, uploadid, idx,
-                    block_data, make_progress_cb(idx), use_put, probe),
+                    block_data, make_progress_cb(idx), use_put, probe,
+                    abort=abort),
                 what=f"block {idx + 1}/{num_blocks} of "
                      f"{os.path.basename(remote_path)}",
                 on_retry=on_retry,
@@ -782,6 +832,10 @@ class BaiduProvider(CloudProvider):
                 self._superfile_put = True
                 use_put = True
                 start_index = 1
+            except TransferAborted:
+                # 用户取消不是「PUT 不被支持」的证据，别把它记成实例结论，
+                # 更别带着这个错误结论回退去传 multipart。
+                raise
             except Exception as exc:  # noqa: BLE001 - 回退信号
                 logger.warning(
                     "PUT 裸 body 上传分片失败（%s: %s），本实例改用 multipart POST",
@@ -802,12 +856,16 @@ class BaiduProvider(CloudProvider):
         for i in range(start_index, num_blocks):
             queue.put_nowait(i)
 
-        abort = asyncio.Event()
+        # 内部分片工作池的停止信号。别和上面的 ``abort``（用户的取消信号）
+        # 混用：一个管「这次上传出错了，别再发新片」，一个管「用户点了跳过」。
+        stop_workers = asyncio.Event()
         errors: list[BaseException] = []
 
         async def worker() -> None:
             with open(local_path, "rb") as fh:
-                while not abort.is_set():
+                while not stop_workers.is_set():
+                    if abort is not None and abort.is_set():
+                        return
                     try:
                         idx = queue.get_nowait()
                     except asyncio.QueueEmpty:
@@ -816,11 +874,13 @@ class BaiduProvider(CloudProvider):
                     block_data = fh.read(block_size)
                     try:
                         await upload_block_with_retry(idx, block_data, use_put)
+                    except TransferAborted:
+                        raise
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - collected below
                         errors.append(exc)
-                        abort.set()
+                        stop_workers.set()
                         return
                     if progress_callback:
                         # Doubles as the per-block cancellation check.
@@ -829,10 +889,28 @@ class BaiduProvider(CloudProvider):
 
         worker_count = max(1, min(upload_concurrency, worker_limit,
                                   num_blocks - start_index))
-        await asyncio.gather(*(worker() for _ in range(worker_count)))
+        # return_exceptions=True：取消是「全体同时中断」，没有它，第一个
+        # TransferAborted 会被 gather 抛出去，剩下的 worker 变成没人收的
+        # 后台任务，异常被 asyncio 记成 "never retrieved" 噪音。
+        results = await asyncio.gather(
+            *(worker() for _ in range(worker_count)), return_exceptions=True)
+
+        if abort is not None and abort.is_set():
+            raise TransferAborted("上传已取消")
+        for r in results:
+            if isinstance(r, asyncio.CancelledError):
+                raise r
+            if isinstance(r, TransferAborted):
+                raise r
+            if isinstance(r, BaseException):
+                raise r
 
         if errors:
             raise errors[0]
+
+        # 取消信号可能在最后一个分片写完之后才到（正在等回执/等合并）。
+        if abort is not None and abort.is_set():
+            raise TransferAborted("上传已取消")
 
         # 所有分片都发完了，接下来只是等百度合并。字节计数此刻已经等于文件
         # 大小，界面会停在 100%，所以单独标一个阶段：让用户看到「等待云端
@@ -856,23 +934,26 @@ class BaiduProvider(CloudProvider):
         async def do_create() -> bool:
             # 合并本身是个小 JSON 请求，正常 1~3 秒。给它 120s：被限流时会
             # 一直吊着，等满 300s 再重试毫无意义，还让「100%」多停两分半。
-            async with session.post(f"{PAN_API_BASE}/file", params=create_params,
-                                     data=create_data,
-                                     timeout=aiohttp.ClientTimeout(total=120)) as resp:
-                text = await resp.text()
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError:
-                    raise _non_json_error("create 返回非 JSON", text)
-                if data.get("errno"):
-                    raise RuntimeError(f"Create failed: {data}")
-                return True
+            async def _do() -> bool:
+                async with session.post(f"{PAN_API_BASE}/file", params=create_params,
+                                         data=create_data,
+                                         timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                    text = await resp.text()
+                    try:
+                        data = json.loads(text)
+                    except json.JSONDecodeError:
+                        raise _non_json_error("create 返回非 JSON", text)
+                    if data.get("errno"):
+                        raise RuntimeError(f"Create failed: {data}")
+                    return True
+
+            return await run_with_abort(_do, abort, "合并请求已取消")
 
         return await retry_async(
             do_create, what=f"create {os.path.basename(remote_path)}")
 
     async def download_file(self, remote_path: str, local_path: str,
-                            progress_callback=None) -> bool:
+                            progress_callback=None, abort=None) -> bool:
         """Download a file from Baidu Pan.
 
         Uses the PCS download endpoint directly, which returns a 302
@@ -909,6 +990,10 @@ class BaiduProvider(CloudProvider):
             try:
                 with open(tmp_path, "wb") as f:
                     async for chunk in resp.content.iter_chunked(DOWNLOAD_CHUNK_SIZE):
+                        # 下载没有分片，只能在块边界上响应取消：256KB 一块，
+                        # 正常网速下就是几十毫秒的事。
+                        if abort is not None and abort.is_set():
+                            raise TransferAborted("下载已取消")
                         f.write(chunk)
                         downloaded += len(chunk)
                         traffic.add_sent("download", len(chunk))

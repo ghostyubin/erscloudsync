@@ -19,12 +19,32 @@ const App = {
     poll115Timer: null,
     progressTimer: null,
     _prevTransfers: {},  // {transfer_id: {transferred, time}} for per-file speed
+    // 仪表盘每秒整块重绘（container.innerHTML = ...）。如果重绘正好发生在
+    // 手指按下和抬起之间，按钮元素被换掉，浏览器就不会派发 click —— 表现
+    // 就是「点了没反应」。按住期间冻结重绘，抬起后下一次轮询再补上。
+    _pointerHeld: false,
+    _lastCardsHtml: null,
+    _skipping: new Set(),   // `${taskId}:${transferId}`，已请求跳过、等取消生效
 
     // ---- Initialization ----
     init() {
         this.bindNav();
         this.loadAll();
         this.startProgressPolling();
+        let holdTimer = null;
+        document.addEventListener('pointerdown', () => {
+            this._pointerHeld = true;
+            // 兜底：指针在页面外抬起、右键菜单抢焦点等情况可能收不到
+            // pointerup，5 秒后强制解冻，别让仪表盘永远定住。
+            clearTimeout(holdTimer);
+            holdTimer = setTimeout(() => { this._pointerHeld = false; }, 5000);
+        }, true);
+        ['pointerup', 'pointercancel'].forEach(ev => document.addEventListener(
+            ev, () => {
+                this._pointerHeld = false;
+                clearTimeout(holdTimer);
+            }, true));
+        window.addEventListener('blur', () => { this._pointerHeld = false; });
         // Leaving the drawer open while rotating to landscape would cover the
         // page with a 250px-wide panel, so close it once a desktop width is back.
         window.addEventListener('resize', () => {
@@ -65,6 +85,9 @@ const App = {
 
     switchView(view) {
         this.currentView = view;
+        // 切视图后容器可能被别处重写，缓存作废，保证下一次渲染一定落 DOM。
+        this._lastCardsHtml = null;
+        this._lastTasksHtml = null;
         this.closeSidebar();
         // Map sub-views to their parent nav item for active highlighting
         // (任务管理 is reached from 全局设置 → 同步设置, and is now the only
@@ -170,7 +193,7 @@ const App = {
         // Render sync cards
         const container = document.getElementById('sync-cards');
         if (tasks.length === 0) {
-            container.innerHTML = `
+            const emptyHtml = `
                 <div class="empty-state" style="padding:64px 20px;">
                     <div style="font-size:48px;margin-bottom:12px;opacity:0.3;">📂</div>
                     <div>暂无同步任务</div>
@@ -179,8 +202,19 @@ const App = {
                         新建任务
                     </button>
                 </div>`;
+            if (this._lastCardsHtml !== emptyHtml) {
+                container.innerHTML = emptyHtml;
+                this._lastCardsHtml = emptyHtml;
+            }
         } else {
-            container.innerHTML = tasks.map(t => this.renderSyncCard(t)).join('');
+            const html = tasks.map(t => this.renderSyncCard(t)).join('');
+            // 只在 HTML 真的变了才写 DOM：暂停/完成后卡片是静态的，每秒重
+            // 绘一次没有任何收益，还会把正在进行的选择、滚动位置和点击全
+            // 部打掉。按住鼠标/手指期间也跳过，保证 click 能落到原元素上。
+            if (html !== this._lastCardsHtml && !this._pointerHeld) {
+                container.innerHTML = html;
+                this._lastCardsHtml = html;
+            }
         }
 
         // Disk usage + build version + the traffic strip. All cheap, and firing
@@ -317,6 +351,12 @@ const App = {
 
         // Active transfers
         const transfers = p.active_transfers || [];
+        // 已经不在列表里的「取消中」标记要及时清掉，否则 transfer_id 复用
+        // 时会把下一个文件误标成正在取消。
+        const liveIds = new Set(transfers.map(t => `${task.id}:${t.transfer_id}`));
+        for (const k of [...this._skipping]) {
+            if (k.startsWith(`${task.id}:`) && !liveIds.has(k)) this._skipping.delete(k);
+        }
 
         let transfersHtml = '';
         if (isActive && transfers.length > 0) {
@@ -337,10 +377,35 @@ const App = {
                 // 这时候还写「上传中」会让人以为程序卡死。百度限流时这一步
                 // 能被吊到超时，所以必须把真实状态说出来。
                 const finalizing = t.phase === 'finalizing';
-                const statusText = finalizing ? '等待云端确认' : `${actionName}中`;
-                const sizeText = finalizing
-                    ? `${this.formatSize(t.file_size)} · 分片已发完`
-                    : `${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}`;
+                const isUpload = t.action !== 'download';
+                // 已经点过「跳过」、正在等后端断流：立刻给出反馈，别让按钮
+                // 看起来没反应（真正断流要等到下一次请求被取消）。
+                const skipping = this._skipping.has(`${task.id}:${t.transfer_id}`);
+                // 等待时长：从第一次看到 finalizing 开始算，让这段时间有个
+                // 心跳。同一个 transfer_id 在一次运行内唯一，但跨运行会重
+                // 复，所以 key 里带上 task 和路径。
+                let waited = 0;
+                if (finalizing) {
+                    const tkey = `${task.id}:${t.transfer_id}:${t.file_path}`;
+                    const prev = this._prevTransfers[tkey];
+                    if (!prev || !prev.finalizingSince) {
+                        this._prevTransfers[tkey] = { finalizingSince: Date.now() };
+                    } else {
+                        waited = Math.max(0, Math.round((Date.now() - prev.finalizingSince) / 1000));
+                    }
+                }
+                const statusText = skipping
+                    ? '取消中…'
+                    : (finalizing
+                        ? (isUpload ? '等待云端确认' : '收尾中')
+                        : `${actionName}中`);
+                const sizeText = skipping
+                    ? `${this.formatSize(t.file_size)} · 已断开连接`
+                    : (finalizing
+                        ? `${this.formatSize(t.file_size)} · `
+                          + (isUpload ? '分片已发完' : '数据已收完')
+                          + (waited > 0 ? ` · ${waited}s` : '')
+                        : `${this.formatSize(t.transferred)} / ${this.formatSize(t.file_size)}`);
 
                 return `
                     <div class="transfer-widget">
@@ -349,7 +414,7 @@ const App = {
                                 <div class="transfer-file-icon">${actionIcon}</div>
                                 <div class="transfer-filename">${this.escape(this.basename(t.file_path))}</div>
                             </div>
-                            <button class="transfer-cancel-btn" title="跳过此文件（可在传输记录里重试）" onclick="app.skipFile(${task.id}, ${t.transfer_id}, '${this.escapeAttr(t.file_path || '')}', '${t.action || ''}', ${t.file_size || 0})">
+                            <button class="transfer-cancel-btn" title="跳过此文件（可在传输记录里重试）" ${skipping ? 'disabled' : ''} onclick="app.skipFile(${task.id}, ${t.transfer_id}, '${this.escapeAttr(t.file_path || '')}', '${t.action || ''}', ${t.file_size || 0})">
                                 <svg viewBox="0 0 24 24" width="12" height="12"><path fill="currentColor" d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
                             </button>
                         </div>
@@ -363,16 +428,17 @@ const App = {
                                 <span class="transfer-size">${sizeText}</span>
                             </div>
                             <div class="transfer-right-info">
-                                <span class="transfer-speed">${finalizing ? '—' : this.formatSpeed(fileSpeed)}</span>
-                                <span class="dir-tag ${dirTagClass}">${finalizing ? '合并' : actionName}</span>
+                                <span class="transfer-speed">${(finalizing || skipping) ? '—' : this.formatSpeed(fileSpeed)}</span>
+                                <span class="dir-tag ${dirTagClass}">${skipping ? '取消' : (finalizing ? (isUpload ? '合并' : '校验') : actionName)}</span>
                             </div>
                         </div>
                     </div>`;
             }).join('');
-            // Clean up stale entries
-            const activeIds = new Set(transfers.map(t => t.transfer_id || t.file_path));
+            // Clean up stale entries (keys are `task:transfer:path`, see above)
+            const activeKeys = new Set(transfers.map(
+                t => `${task.id}:${t.transfer_id}:${t.file_path}`));
             for (const k of Object.keys(this._prevTransfers)) {
-                if (!activeIds.has(k)) delete this._prevTransfers[k];
+                if (!activeKeys.has(k)) delete this._prevTransfers[k];
             }
         } else if (isActive) {
             transfersHtml = `<div class="empty-hint">${phase === 'scanning' ? '扫描文件中...' : '处理中...'}</div>`;
@@ -842,7 +908,7 @@ const App = {
             paused: { text: '已暂停', badge: 'badge-both' },
         };
 
-        container.innerHTML = this.tasks.map(t => {
+        const html = this.tasks.map(t => {
             const st = statusMap[t.status] || statusMap.idle;
             let progressInfo = '';
             if (t.is_running && t.progress) {
@@ -878,6 +944,13 @@ const App = {
                     </div>
                 </div>`;
         }).join('');
+
+        // 同仪表盘：内容没变就别重绘，按住期间也别重绘，否则按钮会在按下
+        // 和抬起之间被换掉，click 事件直接丢失。
+        if (html !== this._lastTasksHtml && !this._pointerHeld) {
+            container.innerHTML = html;
+            this._lastTasksHtml = html;
+        }
     },
 
     async openCreateTaskDialog() {
@@ -1090,23 +1163,29 @@ const App = {
     // is why a skipped file came straight back. Cancel the live transfer AND
     // record the decision.
     async skipFile(taskId, transferId, filePath, action, size) {
+        const name = this.basename(filePath || '');
+        // 先断流、再记账。cancel-transfer 只是在内存里置一个事件，立刻返回；
+        // ignore-file 要写 SQLite。顺序反过来的话，一次慢提交就会把「点了
+        // 跳过」的反应时间拖到几秒。
+        if (transferId != null) {
+            const key = `${taskId}:${transferId}`;
+            this._skipping.add(key);
+            setTimeout(() => this._skipping.delete(key), 10000);
+            try {
+                await this.api('POST', `/api/tasks/${taskId}/cancel-transfer`,
+                               { transfer_id: transferId });
+                this.toast(`已跳过 ${name}，正在断流`, 'info');
+            } catch (e) {
+                // The transfer may have finished between render and click.
+            }
+        }
+        if (!filePath) return;
         try {
-            if (filePath) {
-                await this.api('POST', `/api/tasks/${taskId}/ignore-file`, {
-                    path: filePath,
-                    action: action || '',
-                    size: size || 0,
-                });
-            }
-            if (transferId != null) {
-                try {
-                    await this.api('POST', `/api/tasks/${taskId}/cancel-transfer`,
-                                   { transfer_id: transferId });
-                } catch (e) {
-                    // The transfer may have finished between render and click.
-                }
-            }
-            this.toast('已跳过，可在传输记录里点「重试」恢复', 'info');
+            await this.api('POST', `/api/tasks/${taskId}/ignore-file`, {
+                path: filePath,
+                action: action || '',
+                size: size || 0,
+            });
         } catch (e) {
             this.toast('跳过失败: ' + e.message, 'error');
         }

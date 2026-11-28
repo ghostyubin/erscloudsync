@@ -31,6 +31,17 @@ class PermanentError(RuntimeError):
     """
 
 
+class TransferAborted(Exception):
+    """用户在传文件的过程中点了「跳过」或「暂停」。
+
+    单独一个类型，是为了和 ``asyncio.CancelledError`` 区分开：后者会一路
+    冒到 ``asyncio.gather``，看起来像事件循环把任务取消了；这里只是「这个
+    文件不再传了」，引擎要按 skipped 记账，整轮同步照常收尾。
+
+    重试逻辑同样不能重试它——用户点了一次跳过，不该 15 秒后再传一遍。
+    """
+
+
 # Substrings that mark an error as permanent. Matching on the message is
 # crude but these come from Baidu/PCS JSON bodies that we surface verbatim
 # in RuntimeError messages.
@@ -55,6 +66,7 @@ _PERMANENT_MARKERS = (
 # cancellation.
 _NEVER_RETRY_EXC = (
     asyncio.CancelledError,
+    TransferAborted,
     FileNotFoundError,
     IsADirectoryError,
     NotADirectoryError,
