@@ -615,6 +615,12 @@ body {
   color: #93c5fd;
 }
 
+/* 编辑任务（铅笔）：和同步按钮同一排，传完/暂停后想改路径直接点这里 */
+.card-icon-btn-edit:hover {
+  background: rgba(167, 139, 250, 0.3);
+  color: #c4b5fd;
+}
+
 /* Cancel button on transfer widget */
 .transfer-cancel-btn {
   width: 22px;
