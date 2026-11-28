@@ -112,6 +112,21 @@ LOCATE_UPLOAD_APPID = "250528"
 # "file not found" and sent us hunting for a path bug that was never there.
 EMPTY_FILE_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 
+# create（合并）的超时。实测正常 0.6~1.1s、满载 3.5~18s，被限流时会一直吊着
+# 不回包。原来给 120s：一旦吊住，「等待云端确认」就白停两分钟，用户看到的是
+# 100+ 秒不动。25s 足够区分「慢」和「死了」。
+CREATE_TIMEOUT = 25
+
+# 这两个 errno 表示「这个 uploadid 已经不能再用」：
+#   31355 — 超时/断连之后再调 create（实测 2026-11-28，130.8s 那一例）
+#   31500 — 分片没传全 / uploadid 无效
+# 复用只会一直错，必须让上层重新 precreate 拿新 uploadid。
+SESSION_LOST_ERRNOS = frozenset({31355, 31500})
+
+# 控制面（列目录、查文件）用的短超时：只为确认一个事实，不值得排队等太久。
+PROBE_TIMEOUT = 20
+
+
 # 动态域名缓存。key 里带 token 前缀，换号/刷新 token 后不会复用错域名。
 _UPLOAD_SERVER_CACHE: dict = {"base": "", "at": 0.0, "token": ""}
 
@@ -209,6 +224,14 @@ class _PutNotSupported(PermanentError):
     """
 
 
+class _UploadSessionLost(RuntimeError):
+    """create 失败，而且这个 uploadid 已经作废了。
+
+    单独一个类型是为了和「合并失败但会话还能用」区分：遇到它不能再用同一个
+    uploadid 重试（只会一路 31355/31500），必须让上层重新 precreate。
+    """
+
+
 def _non_json_error(what: str, text: str) -> RuntimeError:
     """百度偶尔直接吐一个 HTML 错误页（限流/风控/临时故障）而不是 JSON。
 
@@ -255,7 +278,18 @@ class BaiduProvider(CloudProvider):
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
+            # keepalive 默认只有 15s：precreate 走 pan.baidu.com，接下来几十分钟
+            # 都在往 d.pcs.baidu.com 传分片，回到 create 时那条连接早被回收，
+            # 只能重新 DNS+TCP+TLS。空载时重建约 1s，满载时一个 RTT 就要 0.5~1.5s，
+            # 握手放大到 3~18s（2026-11-28 实测）。把空闲期放宽到 3 分钟，
+            # 让 precreate 的连接活到 create。
+            connector = aiohttp.TCPConnector(
+                limit=24,
+                keepalive_timeout=180,
+                enable_cleanup_closed=True,
+            )
             self._session = aiohttp.ClientSession(
+                connector=connector,
                 timeout=aiohttp.ClientTimeout(total=300),
                 # Baidu sometimes answers with Content-Encoding: gzip while the
                 # body is not actually gzipped, which makes aiohttp raise
@@ -508,6 +542,28 @@ class BaiduProvider(CloudProvider):
             return None
         except Exception:
             return None
+
+    async def _remote_size(self, remote_path: str) -> Optional[int]:
+        """云端那个文件的字节数；确认不存在返回 None。
+
+        和 ``get_file_info`` 的区别：这里**不吞异常**。合并失败后要拿它判断
+        「到底是没传上去，还是传上去了只是回执丢了」，如果查询自己失败
+        （被限流、目录读不到）却当成「不存在」，就会白白重传整个文件。
+        """
+        remote_path = self.normalize_path(remote_path)
+        parent = self.parent_path(remote_path)
+        name = remote_path.rsplit("/", 1)[-1]
+        try:
+            entries = await asyncio.wait_for(self.list_files(parent),
+                                             PROBE_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 只有「目录不存在」能当空
+            if self._is_dir_missing(exc):
+                return None
+            raise
+        for entry in entries:
+            if entry.name == name:
+                return entry.size
+        return None
 
     async def upload_file(self, local_path: str, remote_path: str,
                           progress_callback=None, _transfer=None,
@@ -945,7 +1001,7 @@ class BaiduProvider(CloudProvider):
         if _transfer is not None:
             _transfer.phase = "finalizing"
 
-        # 3. Create (finalize) — retried for the same reason as precreate
+        # 3. Create (finalize)
         create_params = {
             "method": "create",
             "access_token": self.access_token,
@@ -958,19 +1014,22 @@ class BaiduProvider(CloudProvider):
             "uploadid": uploadid,
         }
 
-        async def do_create() -> bool:
-            # 合并本身是个小 JSON 请求，正常 1~3 秒。给它 120s：被限流时会
-            # 一直吊着，等满 300s 再重试毫无意义，还让「100%」多停两分半。
+        async def _create_once() -> bool:
             async def _do() -> bool:
-                async with session.post(f"{PAN_API_BASE}/file", params=create_params,
-                                         data=create_data,
-                                         timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                async with session.post(
+                        f"{PAN_API_BASE}/file", params=create_params,
+                        data=create_data,
+                        timeout=aiohttp.ClientTimeout(total=CREATE_TIMEOUT)) as resp:
                     text = await resp.text()
                     try:
                         data = json.loads(text)
                     except json.JSONDecodeError:
                         raise _non_json_error("create 返回非 JSON", text)
-                    if data.get("errno"):
+                    errno = data.get("errno")
+                    if errno:
+                        if errno in SESSION_LOST_ERRNOS:
+                            raise _UploadSessionLost(
+                                f"create errno {errno}（uploadid 已失效）")
                         raise RuntimeError(f"Create failed: {data}")
                     return True
 
@@ -981,8 +1040,28 @@ class BaiduProvider(CloudProvider):
         # 问「这一段为什么十几秒」，又只能靠猜。
         create_started = time.time()
         try:
-            return await retry_async(
-                do_create, what=f"create {os.path.basename(remote_path)}")
+            try:
+                return await _create_once()
+            except TransferAborted:
+                # 用户点的跳过/暂停，和合并成败无关。
+                raise
+            except (asyncio.TimeoutError, aiohttp.ClientError, OSError,
+                    _UploadSessionLost) as exc:
+                # 超时 / 断连 / uploadid 失效：**请求**失败了，但云端很可能
+                # 已经把文件合并好了，只是回执没回来。花一次列目录确认，
+                # 比整文件重传 13MB 便宜得多（实测 130s 那一例就是这情况）。
+                try:
+                    remote_size = await self._remote_size(remote_path)
+                except Exception as check_exc:  # noqa: BLE001 - 只是查证
+                    logger.warning("create 失败后无法查证云端：%s", check_exc)
+                    remote_size = None
+                if remote_size == file_size:
+                    logger.info(
+                        "create 报错（%s: %s），但云端已有 %s（%.1fMB），"
+                        "按成功处理", type(exc).__name__, exc,
+                        os.path.basename(remote_path), file_size / 1048576)
+                    return True
+                raise
         finally:
             cost = time.time() - create_started
             if cost >= 5:
@@ -990,6 +1069,7 @@ class BaiduProvider(CloudProvider):
                     "create %s 用了 %.1fs（%d 个分片 %.1fMB）",
                     os.path.basename(remote_path), cost, num_blocks,
                     file_size / 1048576)
+
 
     async def download_file(self, remote_path: str, local_path: str,
                             progress_callback=None, abort=None) -> bool:

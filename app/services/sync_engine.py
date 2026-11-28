@@ -936,6 +936,10 @@ class SyncEngine:
                                     _transfer=transfer, abort=abort),
                                 what=f"upload {os.path.basename(op.local_path)}",
                                 on_retry=_reset_progress,
+                                # 能冒到这一层的基本都是 precreate/create 被
+                                # 限流（分片有自己的 15s 退避）。默认 3s 等于
+                                # 立刻再撞一次墙，还得多传一遍整个文件。
+                                delay=15,
                             )
                             # 云端实际存了多少字节：加密时是密文大小，普通任务
                             # 就是明文大小。下一轮靠它判断「云端有没有变」。
