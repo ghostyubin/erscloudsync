@@ -2740,6 +2740,7 @@ const App = {
         const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
         const taskName = this.escape(r.task_name || `任务#${r.task_id}`);
         const size = r.file_size ? this.formatSize(r.file_size) : '';
+        const durText = this._formatDuration(r.duration);
 
         return `
             <div class="rec-item ${statusCls}" onclick="this.classList.toggle('expanded')">
@@ -2768,10 +2769,7 @@ const App = {
                         ${failed ? `<span class="rec-fail" title="${this.escape(r.error || '')}">失败${(r.retry_count || 0) > 0 ? ` ×${(r.retry_count || 0) + 1}` : ''}</span>`
                                  : (skipped ? `<span class="rec-skip" title="${this.escape(r.error || '')}">已跳过</span>`
                                             : `<span class="rec-status-ok">成功</span>`)}
-                        ${(() => {
-                            const dur = this._formatDuration(r.duration);
-                            return dur ? `<span class="rec-dur">· 用时 ${dur}</span>` : '';
-                        })()}
+                        ${durText ? `<span class="rec-dur">· 用时 ${durText}</span>` : ''}
                     </div>
                 </div>
                 <div class="rec-actions">
