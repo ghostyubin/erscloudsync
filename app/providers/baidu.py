@@ -86,7 +86,6 @@ PAN_API_BASE = "https://pan.baidu.com/rest/2.0/xpan"
 PCS_API_BASE = "https://d.pcs.baidu.com/rest/2.0/pcs"
 
 # Upload thresholds
-MAX_SIMPLE_UPLOAD_SIZE = 4 * 1024 * 1024  # 4MB - use simple upload below this
 DOWNLOAD_CHUNK_SIZE = 256 * 1024  # 256KB chunks for download progress reporting
 
 # 分片上传的硬上限：superfile2 的 partseq 实测只接受 0..2047。
@@ -137,6 +136,19 @@ SESSION_LOST_ERRNOS = frozenset({31355, 31500})
 
 # 控制面（列目录、查文件）用的短超时：只为确认一个事实，不值得排队等太久。
 PROBE_TIMEOUT = 20
+
+# 目录列表的短缓存时长。同一个父目录在一轮同步里会被查很多遍：扫描刚列过、
+# 上传前要预检同名目录（rtype）、create 失败后要核对云端、建目录前要查存在性。
+# 2 秒足够把同一批并发上传的重复查询合并掉，又不至于让下一轮读到旧数据
+# （list_all_files 每次进扫描都会清一次缓存）。设 0 可关闭。
+LIST_CACHE_TTL = float(os.environ.get("BAUDUSYNC_LIST_CACHE_TTL", "2"))
+
+# 递归扫描的硬上限。list_all_files 用 BFS 走目录树，如果云端回了一个自引用
+# 目录（X/sub -> X），或者接口返回脏路径（每层都在原路径后面再拼一节），
+# 队列就永远排不空、路径无限加长，内存会一路涨到把整台机器打爆——实测 90 秒
+# 能吃掉 10GB。这里加两道闸：已访问集合去环 + 层数上限。64 层对网盘目录树
+# 绰绰有余，真撞上了说明数据有问题，跳过该子树比把机器拖死强。
+MAX_SCAN_DEPTH = int(os.environ.get("BAUDUSYNC_MAX_SCAN_DEPTH", "64"))
 
 # 「等一片的回执」单独限时。aiohttp 的 sock_read 只在「不发数据、等响应」时
 # 计时，发送阶段不计，所以 12 秒不会误杀 800KB/s 的慢速上传；它管的是
@@ -410,6 +422,13 @@ class BaiduProvider(CloudProvider):
         # 只有「复用了旧会话」才值得在 31355 之后重新开一轮；全新会话报
         # 会话失效时整轮重传只是白等。每次 _chunked_upload_once 都会重置。
         self._resume_used: bool = False
+        # 目录列表短缓存（见 list_files）：path -> (写入时刻, [FileInfo])
+        self._list_cache: dict[str, tuple[float, list[FileInfo]]] = {}
+        # 同一目录的查询去重：path -> 在飞的 Task。4 个 worker 查同一个
+        # 父目录时，后到的直接等第一个的结果，不发重复请求。
+        self._list_inflight: dict[str, asyncio.Task] = {}
+        self._list_cache_hits = 0
+        self._list_cache_misses = 0
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -592,12 +611,58 @@ class BaiduProvider(CloudProvider):
         except Exception as e:
             return False, str(e)
 
-    async def list_files(self, remote_path: str) -> list[FileInfo]:
+    async def list_files(self, remote_path: str,
+                         fresh: bool = False) -> list[FileInfo]:
         """List immediate children of remote_path.
 
-        Uses the /xpan/file endpoint which is supported by the built-in
-        credentials (ES File Manager's app id). The /xpan/multimedia
-        endpoint returns "unsupported api" with these credentials.
+        结果缓存 ``LIST_CACHE_TTL`` 秒，同一个目录的并发查询会合并成一次
+        请求。上传流程里一个文件要查 2~3 次父目录，扫描阶段刚刚也查过，
+        这些都能命中。
+
+        ``fresh=True`` 完全绕过缓存，也不写缓存。**核对云端状态时必须用它**：
+        create 失败后要判断「是不是其实已经传上去了」，缓存里那份是发起
+        上传之前的快照，拿它判断永远得到「不存在」，整个文件白传一遍。
+        """
+        remote_path = self.normalize_path(remote_path)
+        if fresh or LIST_CACHE_TTL <= 0:
+            return list(await self._list_files_uncached(remote_path))
+
+        cached = self._list_cache.get(remote_path)
+        if cached is not None and time.monotonic() - cached[0] < LIST_CACHE_TTL:
+            self._list_cache_hits += 1
+            return list(cached[1])
+
+        pending = self._list_inflight.get(remote_path)
+        if pending is not None:
+            self._list_cache_hits += 1
+            # shield：外面通常套着 wait_for(PROBE_TIMEOUT)，超时取消的是
+            # 我这个协程；不能让取消顺着 await 传到别的上传也在等的那个
+            # 任务上，否则一次超时会把几个文件一起判成「查不到」。
+            return list(await asyncio.shield(pending))
+
+        self._list_cache_misses += 1
+        task = asyncio.ensure_future(self._list_files_uncached(remote_path))
+        self._list_inflight[remote_path] = task
+        try:
+            entries = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # 我先走一步，但任务还活着：把它的结果/异常接管掉，否则
+            # asyncio 会在 GC 时打「Task exception was never retrieved」。
+            task.add_done_callback(
+                lambda t: t.cancelled() or t.exception())
+            raise
+        finally:
+            # 只删自己这一条，避免把别人的在飞任务抹掉
+            if self._list_inflight.get(remote_path) is task:
+                del self._list_inflight[remote_path]
+        self._list_cache[remote_path] = (time.monotonic(), entries)
+        return list(entries)
+
+    async def _list_files_uncached(self, remote_path: str) -> list[FileInfo]:
+        """真正发请求的分页列举（缓存层在 ``list_files``）。
+
+        用 /xpan/file（内置凭据支持）；/xpan/multimedia 对这组凭据报
+        "unsupported api"。``recursion=1`` 不支持，只返回一层。
         """
         remote_path = self.normalize_path(remote_path)
         files = []
@@ -635,16 +700,24 @@ class BaiduProvider(CloudProvider):
     async def list_all_files(self, remote_path: str) -> list[FileInfo]:
         """Recursively list all files under remote_path.
 
-        A missing directory really does mean "nothing here yet", so it is
-        reported as an empty list. Any other failure is raised: silently
-        returning [] on a transient error would make the sync engine think
-        the whole remote tree disappeared and push every local file again.
+        返回 ``[]`` 和「查询失败」是两回事：前者表示「这个目录确实还没有
+        文件」，后者必须抛出去。如果把瞬时失败也当成空目录，同步引擎会以为
+        云端整棵树都消失了，把本地所有文件重传一遍。
+
+        每次进扫描都先清掉目录缓存：扫描是「拿一份云端现状」的入口，读到
+        上一轮留下的快照会让刚传上去的文件反过来被判成「云端没有」。
+
+        目录树必须是**有限**的：用 visited 去环 + MAX_SCAN_DEPTH 限层，避免
+        云端自引用目录或脏路径把 BFS 队列变成无底洞（见 MAX_SCAN_DEPTH 注释）。
         """
         remote_path = self.normalize_path(remote_path)
+        self._list_cache.clear()
         result = []
-        queue = [remote_path]
+        visited = {remote_path}
+        queue = [(remote_path, 0)]
+        skipped = 0
         while queue:
-            current = queue.pop(0)
+            current, depth = queue.pop(0)
             try:
                 entries = await self.list_files(current)
             except Exception as e:
@@ -653,24 +726,45 @@ class BaiduProvider(CloudProvider):
                     continue
                 raise
             for entry in entries:
-                if entry.is_dir:
-                    queue.append(entry.path)
-                else:
+                if not entry.is_dir:
                     result.append(entry)
+                    continue
+                child = self.normalize_path(entry.path)
+                if child in visited:
+                    skipped += 1
+                    logger.warning(
+                        "list_all_files: skip revisited dir %s (cycle in remote tree)", child)
+                    continue
+                if depth + 1 >= MAX_SCAN_DEPTH:
+                    skipped += 1
+                    logger.warning(
+                        "list_all_files: depth limit %s reached at %s, skipping subtree",
+                        MAX_SCAN_DEPTH, child)
+                    continue
+                visited.add(child)
+                queue.append((child, depth + 1))
+        if skipped:
+            logger.warning("list_all_files: skipped %s suspicious dirs under %s",
+                           skipped, remote_path)
         return result
 
-    async def get_file_info(self, remote_path: str) -> Optional[FileInfo]:
+    async def get_file_info(self, remote_path: str,
+                            fresh: bool = False) -> Optional[FileInfo]:
         """Get metadata for a single file.
 
         Uses the /xpan/file?method=list endpoint because the filemetas
         method returns errno=2 (unsupported) with the built-in credentials
         (ES File Manager's app id).
+
+        ``fresh=True`` 绕过目录缓存：判断「这个目录要不要新建」时必须拿
+        真实现状，否则会把已经存在的目录当成不存在，再 create 一次，
+        百度就会造一个带时间戳的副本目录。
         """
         remote_path = self.normalize_path(remote_path)
         try:
             parent = self.parent_path(remote_path)
             filename = remote_path.rsplit("/", 1)[-1]
-            entries = await self.list_files(parent)
+            entries = await self.list_files(parent, fresh=fresh)
             for entry in entries:
                 if entry.name == filename:
                     return entry
@@ -681,16 +775,18 @@ class BaiduProvider(CloudProvider):
     async def _remote_size(self, remote_path: str) -> Optional[int]:
         """云端那个文件的字节数；确认不存在返回 None。
 
-        和 ``get_file_info`` 的区别：这里**不吞异常**。合并失败后要拿它判断
-        「到底是没传上去，还是传上去了只是回执丢了」，如果查询自己失败
-        （被限流、目录读不到）却当成「不存在」，就会白白重传整个文件。
+        和 ``get_file_info`` 的区别：这里**不吞异常**，而且强制读实时数据
+        （``fresh=True``）。合并失败后要拿它判断「到底是没传上去，还是传
+        上去了只是回执丢了」——缓存里那份是上传之前的快照，用它判断永远
+        得到「不存在」；查询自己失败（被限流、目录读不到）也不能当成
+        「不存在」，那会白白重传整个文件。
         """
         remote_path = self.normalize_path(remote_path)
         parent = self.parent_path(remote_path)
         name = remote_path.rsplit("/", 1)[-1]
         try:
-            entries = await asyncio.wait_for(self.list_files(parent),
-                                             PROBE_TIMEOUT)
+            entries = await asyncio.wait_for(
+                self.list_files(parent, fresh=True), PROBE_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - 只有「目录不存在」能当空
             if self._is_dir_missing(exc):
                 return None
@@ -741,7 +837,10 @@ class BaiduProvider(CloudProvider):
                           abort=None) -> bool:
         """Upload a local file to Baidu Pan.
 
-        Uses simple upload for small files and chunked upload for large files.
+        只有一条上传路径：precreate + superfile2 + create。原来按 4MB 分流的
+        ``_simple_upload`` 早就退化成调 ``_chunked_upload`` 的空壳（旧的
+        /pcs/file 简单上传接口对这组凭据回 "file is not authorized"），
+        分流只是多绕一层，已删。
 
         ``abort``（asyncio.Event）由同步引擎传入：用户点「跳过」或「暂停」
         时它会被置位，正在飞的那一条分片请求立刻取消，而不是等超时。
@@ -758,13 +857,9 @@ class BaiduProvider(CloudProvider):
                 await progress_callback(file_size, file_size)
             return True
 
-        # Always use chunked upload (precreate + superfile2 + create) — this
-        # endpoint works with the current credentials, while the legacy
-        # /pcs/file simple upload endpoint returns "file is not authorized".
-        if file_size <= MAX_SIMPLE_UPLOAD_SIZE:
-            success = await self._simple_upload(local_path, remote_path, progress_callback, _transfer=_transfer, abort=abort)
-        else:
-            success = await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer, abort=abort)
+        success = await self._chunked_upload(
+            local_path, remote_path, file_size, progress_callback,
+            _transfer=_transfer, abort=abort)
 
         if success and progress_callback:
             await progress_callback(file_size, file_size)
@@ -809,19 +904,6 @@ class BaiduProvider(CloudProvider):
                     break
                 md5_full.update(chunk)
         return md5_full.hexdigest(), md5_slice.hexdigest()
-
-    async def _simple_upload(self, local_path: str, remote_path: str,
-                             progress_callback=None, _transfer=None,
-                             abort=None) -> bool:
-        """Upload a small file using the chunked flow (single block).
-
-        The legacy /pcs/file simple upload endpoint returns
-        "file is not authorized" with the current credentials, so we use the
-        same precreate + superfile2 + create flow as chunked uploads,
-        but with just one block.
-        """
-        file_size = os.path.getsize(local_path)
-        return await self._chunked_upload(local_path, remote_path, file_size, progress_callback, _transfer=_transfer, abort=abort)
 
     async def _locate_upload_server(self, remote_path: str,
                                     uploadid: str) -> str:
@@ -1498,7 +1580,12 @@ class BaiduProvider(CloudProvider):
             "method": "filemanager",
             "opera": "delete",
         }, data={"filelist": filelist})
-        return data.get("errno", -1) == 0
+        ok = data.get("errno", -1) == 0
+        if ok:
+            # 删掉的东西不能还留在缓存里：本地「目录换成同名文件」时，
+            # 缓存里的旧目录会让上传前的预检误判「云端有同名目录」而拒传。
+            self._list_cache.pop(self.parent_path(remote_path), None)
+        return ok
 
     async def create_directory(self, remote_path: str) -> bool:
         """Create a directory on Baidu Pan.
@@ -1527,8 +1614,10 @@ class BaiduProvider(CloudProvider):
                 return True
 
             # 1) 先确认是否已经存在。存在就别调 create，否则百度会造副本。
+            #    这里必须读实时数据：缓存里没有这个目录，不代表云端没有
+            #    （可能是上一批上传刚建的），误判就会多一个 `xxx_2026...`。
             try:
-                info = await self.get_file_info(remote_path)
+                info = await self.get_file_info(remote_path, fresh=True)
             except Exception:  # noqa: BLE001 - 查询失败就按「不存在」处理
                 info = None
             if info is not None:
