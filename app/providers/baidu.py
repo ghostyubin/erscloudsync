@@ -126,6 +126,51 @@ SESSION_LOST_ERRNOS = frozenset({31355, 31500})
 # 控制面（列目录、查文件）用的短超时：只为确认一个事实，不值得排队等太久。
 PROBE_TIMEOUT = 20
 
+# 「等一片的回执」单独限时。aiohttp 的 sock_read 只在「不发数据、等响应」时
+# 计时，发送阶段不计，所以 12 秒不会误杀 800KB/s 的慢速上传；它管的是
+# 「服务器多久没吭声」。实测 5G 抖动时最后一片数据 2 秒就发完了，回执却拖
+# 40 多秒——那段时间界面一直写「分片已发完」。12 秒不回就当这片丢了，
+# 重传 2~5 秒远比干等划算。
+BLOCK_ACK_TIMEOUT = float(os.environ.get("BAUDUSYNC_ACK_TIMEOUT", "12"))
+
+# 估 total 用的保守上行速度：只求「不要误杀」，不求准。150KB/s 比实测的
+# 800KB/s 慢五倍，4MB 分片算出来 27s，再给 1.5 倍余量。
+_MIN_UPLOAD_RATE = 150 * 1024
+
+# 百度 errno 的中文含义（错误表参考 baidu-netdisk-node，补了我们自己踩过的
+# 31363/31365）。只用于日志与报错文案，不参与控制流——控制流只认
+# SESSION_LOST_ERRNOS。
+_ERRNO_HINTS = {
+    -1: "权益已过期", -3: "文件不存在", -6: "身份验证失败",
+    -7: "文件或目录名错误或无权访问", -8: "文件或目录已存在",
+    -9: "文件或目录不存在", 2: "参数错误",
+    111: "有其它异步任务正在执行",
+    31023: "参数错误", 31024: "没有访问权限", 31034: "命中接口频控",
+    31045: "access_token 验证未通过", 31061: "文件已存在",
+    31064: "上传路径错误",
+    31299: "第一个分片小于 4MB（除最后一片外每片必须 4MB）",
+    31355: "参数异常（uploadid 已失效，或分片不完整）",
+    31360: "url 过期", 31362: "签名错误", 31363: "分片缺失",
+    31364: "超出分片大小限制", 31365: "文件总大小超限",
+    31366: "分片校验失败",
+}
+
+
+def _errno_text(data) -> str:
+    """把 ``{"errno": 31363, ...}`` 变成「errno 31363（分片缺失）: {...}」。
+
+    日志里只有数字时，每次都得回头查表；把中文拼进去，出事那天能少花十分钟。
+    """
+    if isinstance(data, dict):
+        code = data.get("errno")
+        try:
+            hint = _ERRNO_HINTS.get(int(code)) if code is not None else None
+        except (TypeError, ValueError):
+            hint = None
+        if hint:
+            return f"errno {code}（{hint}）: {data}"
+    return str(data)
+
 
 # 动态域名缓存。key 里带 token 前缀，换号/刷新 token 后不会复用错域名。
 _UPLOAD_SERVER_CACHE: dict = {"base": "", "at": 0.0, "token": ""}
@@ -727,13 +772,19 @@ class BaiduProvider(CloudProvider):
         payload = _BlockPayload(block_data, on_progress=on_progress,
                                 filename=f"block_{idx}")
         url = f"{upload_base}/superfile2"
-        # 分片单独限时：会话级的 300s 是给 JSON 接口用的，套在分片上就会
-        # 「最后一片发完 → 界面 100% → 干等五分钟」。超时短一点，失败能快点
-        # 重试，用户也能从日志分辨出是被限流而不是程序卡死。
+        # 分片限时拆成两段：
+        #   sock_read —— 只管「服务器多久没吐一个字」，发送阶段不计时，所以
+        #                12 秒不会误杀慢速上传（4MB 在 150KB/s 下要 27 秒）；
+        #   total     —— 按分片大小估个宽松上限，防止连接被彻底吊死。
+        # 原来两个都是 90 秒：最后一片 2 秒发完，回执拖 40 秒，界面就在
+        # 100% 干等 40 秒。现在 12 秒没回执即断，重传一片比干等便宜。
+        send_est = len(block_data) / _MIN_UPLOAD_RATE
+        block_total = min(max(30.0, send_est * 1.5 + BLOCK_ACK_TIMEOUT + 10),
+                          BLOCK_UPLOAD_TIMEOUT)
         block_timeout = aiohttp.ClientTimeout(
-            total=BLOCK_UPLOAD_TIMEOUT,
-            sock_connect=min(30.0, BLOCK_UPLOAD_TIMEOUT),
-            sock_read=BLOCK_UPLOAD_TIMEOUT)
+            total=block_total,
+            sock_connect=min(15.0, block_total),
+            sock_read=BLOCK_ACK_TIMEOUT)
         if use_put:
             request = session.put(url, params=part_params, data=payload,
                                   timeout=block_timeout)
@@ -763,7 +814,8 @@ class BaiduProvider(CloudProvider):
                             f"分片 {idx} PUT 被拒（HTTP {resp.status}）")
                     raise _non_json_error(f"分片 {idx} 上传返回非 JSON", text)
                 if data.get("error_code"):
-                    raise RuntimeError(f"Block {idx} upload failed: {data}")
+                    raise RuntimeError(
+                        f"Block {idx} upload failed: {_errno_text(data)}")
                 # /pcs/superfile2 returns {"md5": "..."} on success
                 if not data.get("md5"):
                     raise RuntimeError(
@@ -836,7 +888,7 @@ class BaiduProvider(CloudProvider):
                 except json.JSONDecodeError:
                     raise _non_json_error("precreate 返回非 JSON", text)
                 if data.get("errno"):
-                    raise RuntimeError(f"Precreate failed: {data}")
+                    raise RuntimeError(f"Precreate failed: {_errno_text(data)}")
                 created_uploadid = data.get("uploadid")
                 if not created_uploadid:
                     raise RuntimeError(f"No uploadid in precreate response: {data}")
@@ -852,9 +904,19 @@ class BaiduProvider(CloudProvider):
         # 3. Upload blocks — in parallel, each block retried independently.
         # Blocks finish out of order, so progress is aggregated through a
         # shared counter instead of a per-block absolute offset.
-        state = {"total": 0}
+        state = {"total": 0, "tail": 0}
         written = [0] * num_blocks
+        last_idx = num_blocks - 1
+        # 尾片的实际大小（余数片），用来判断「这一片是不是已经发完了」。
+        tail_bytes = max(1, file_size - last_idx * block_size)
 
+        # 最后一片的字节先挂着（state["tail"]），拿到回执才并入。
+        # 「字节满 = 100%」这条兜底本身没错，但它分不清「发出去了」和「云端
+        # 收下了」：5G 抖动时尾片 2 秒发完、回执拖 40 秒，界面就在 100% 上
+        # 写「分片已发完」，看着像合并卡死。现在尾片没回执前进度停在
+        # 97% 左右，文案是「确认最后一片」，语义对得上。
+        # 单分片文件没得退（退就变 0%），所以只标 phase；字节到达时前端自己
+        # 会显示「确认最后一片」。
         def make_progress_cb(idx: int):
             def cb(delta: int) -> None:
                 written[idx] += delta
@@ -862,10 +924,20 @@ class BaiduProvider(CloudProvider):
                 # 实际推给网盘的字节：这里记，重试时 on_retry 只回退 UI 计数，
                 # 不回退这一笔 —— 失败那一轮真发出去了，白传也要算进去。
                 traffic.add_sent("upload", delta)
-                _sync_transfer_progress(_transfer, state["total"], file_size)
+                if idx == last_idx and num_blocks > 1:
+                    state["tail"] += delta
+                # 所有分片都减掉「还没确认的尾片字节」：别的分片写进来的字节
+                # 会走同一个 total，如果不一起扣，界面又会被顶到 100%。
+                _sync_transfer_progress(
+                    _transfer, state["total"] - state["tail"], file_size)
                 if _transfer is not None:
-                    # 有新字节在动了，说明重试已经重新开始发。
-                    _transfer.phase = "transferring"
+                    if idx == last_idx and written[last_idx] >= tail_bytes:
+                        # 尾片的字节全发出去了，剩下只有等这一片的回执。
+                        _transfer.phase = "last_ack"
+                    elif _transfer.phase != "last_ack":
+                        # 别的分片还在发时不能把「尾片在等回执」覆盖掉：
+                        # 尾片最小、最先发完，它的回执才是收尾的关键。
+                        _transfer.phase = "transferring"
             return cb
 
         async def upload_block_with_retry(idx: int, block_data: bytes,
@@ -876,11 +948,15 @@ class BaiduProvider(CloudProvider):
                 # re-adds it instead of double counting.
                 state["total"] -= written[idx]
                 written[idx] = 0
+                if idx == last_idx:
+                    # 尾片重传要从头再算一遍，挂着的字节一并作废。
+                    state["tail"] = 0
                 # 界面上那份计数也要一起退。否则最后一片「字节发完、回执超时」
                 # 时 transferred 已经顶到 file_size，接下来这 15 秒的退避里
                 # 界面一直钉在 100% 并显示「等待云端确认 · 分片已发完」——
                 # 看着像云端合并不动，其实是在等重试（实测 create 只用 0.8s）。
-                _sync_transfer_progress(_transfer, state["total"], file_size)
+                _sync_transfer_progress(
+                    _transfer, state["total"] - state["tail"], file_size)
                 # 退避这 15 秒里界面要说「等待重试」，别既不涨也不动。
                 if _transfer is not None:
                     _transfer.phase = "retrying"
@@ -897,6 +973,12 @@ class BaiduProvider(CloudProvider):
                 # 只会再撞一次墙。15/30 秒的间隔给风控留出冷却窗口。
                 delay=15,
             )
+            # 回执到手：挂着的字节现在才算数，进度顶到 100%。
+            if idx == last_idx and state["tail"]:
+                state["tail"] = 0
+                _sync_transfer_progress(_transfer, state["total"], file_size)
+                if _transfer is not None:
+                    _transfer.phase = "transferring"
 
         # 4. 先单独传 0 号分片，用来确认「PUT 裸 body」是否被这套凭据接受。
         #    失败就整轮回退到 multipart POST，并记住这个结论（实例级），
@@ -1030,7 +1112,7 @@ class BaiduProvider(CloudProvider):
                         if errno in SESSION_LOST_ERRNOS:
                             raise _UploadSessionLost(
                                 f"create errno {errno}（uploadid 已失效）")
-                        raise RuntimeError(f"Create failed: {data}")
+                        raise RuntimeError(f"Create failed: {_errno_text(data)}")
                     return True
 
             return await run_with_abort(_do, abort, "合并请求已取消")
