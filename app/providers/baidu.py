@@ -118,6 +118,17 @@ EMPTY_FILE_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 # 100+ 秒不动。25s 足够区分「慢」和「死了」。
 CREATE_TIMEOUT = 25
 
+# create 的命名策略（rtype）：
+#   1 = 冲突则重命名（百度默认）——会悄悄造出 `xxx_2026...` 副本，原路径
+#       还是旧内容，而同步器只核对大小，于是当成功、下一轮又判 unchanged，
+#       永远修不回来；
+#   2 = 冲突且 block_list 不同才重命名（实测后缀是 `xxx(1)`）；
+#   3 = 覆盖（实测 2026-11-29：路径不变、fs_id 换新、旧文件被原子替换）。
+# 文档要求它和 precreate 的 rtype 保持一致，所以两处都用同一个值。
+# 注意 rtype=3 对**同名目录**是把整个目录删掉换成文件，用之前必须确认类型
+# （见 _pick_create_rtype）。
+CREATE_RTYPE_OVERWRITE = 3
+
 # 这两个 errno 表示「这个 uploadid 已经不能再用」：
 #   31355 — 超时/断连之后再调 create（实测 2026-11-28，130.8s 那一例）
 #   31500 — 分片没传全 / uploadid 无效
@@ -689,6 +700,42 @@ class BaiduProvider(CloudProvider):
                 return entry.size
         return None
 
+    async def _pick_create_rtype(self, remote_path: str) -> int:
+        """上传前决定 create 用哪种命名策略。
+
+        默认要 3（覆盖）：否则对已存在的同名文件，百度会造一个带时间戳的
+        副本，原路径仍是旧内容——而同步器只核对大小，会当成成功，下一轮又
+        判 unchanged，那份文件永远修不回来（实测 A 组）。
+
+        但 rtype=3 对**同名目录**是把整个目录删掉换成文件（实测 G 组：
+        目录连同里面的文件一起消失）。同步场景里「本地把目录换成文件」是
+        可能发生的，代价太大，所以在拿不准的时候必须退回 1（冲突改名）：
+        宁可多一个改名副本，也不能删云端目录。
+
+        代价是每个文件多一次 list（读接口，比重传/覆盖都便宜）。查询失败
+        也退回 1，降级方向永远是「不破坏云端」。
+        """
+        try:
+            entries = await asyncio.wait_for(
+                self.list_files(self.parent_path(remote_path)), PROBE_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 查不到就不敢覆盖
+            if self._is_dir_missing(exc):
+                # 父目录都还没有：不可能有同名目录挡路，放心覆盖。
+                return CREATE_RTYPE_OVERWRITE
+            logger.warning(
+                "上传前无法确认 %s 的类型（%s: %s），退回 rtype=1（不覆盖）",
+                os.path.basename(remote_path), type(exc).__name__, exc)
+            return 1
+        name = remote_path.rsplit("/", 1)[-1]
+        for entry in entries:
+            if entry.name == name:
+                if entry.is_dir:
+                    raise PermanentError(
+                        f"云端同名目录已存在，拒绝用文件覆盖：{remote_path}"
+                        "（覆盖会连同目录里的文件一起删掉，请先处理云端目录）")
+                break
+        return CREATE_RTYPE_OVERWRITE
+
     async def upload_file(self, local_path: str, remote_path: str,
                           progress_callback=None, _transfer=None,
                           abort=None) -> bool:
@@ -987,6 +1034,9 @@ class BaiduProvider(CloudProvider):
         # 1. Precreate (retried — a hiccup here would otherwise fail the
         # whole file before a single byte is sent)
         await self._ensure_token()
+        # 先定命名策略：这一步在传任何字节之前，遇到同名目录能立刻停手，
+        # 不白传 13MB。查询失败会自动降级成 1（不覆盖）。
+        create_rtype = await self._pick_create_rtype(remote_path)
         params = {
             "method": "precreate",
             "access_token": self.access_token,
@@ -997,6 +1047,7 @@ class BaiduProvider(CloudProvider):
             "isdir": 0,
             "block_list": json.dumps(block_md5_list),
             "autoinit": 1,
+            "rtype": create_rtype,
         }
         if resume is not None:
             # 带上原来的 uploadid：百度复用同一个会话，不走全新会话，
@@ -1280,6 +1331,7 @@ class BaiduProvider(CloudProvider):
             "isdir": 0,
             "block_list": json.dumps(block_md5_list),
             "uploadid": uploadid,
+            "rtype": create_rtype,
         }
 
         async def _create_once() -> bool:
@@ -1307,6 +1359,24 @@ class BaiduProvider(CloudProvider):
                                 "保留 uploadid，重试只补缺片",
                                 os.path.basename(remote_path))
                         raise RuntimeError(f"Create failed: {_errno_text(data)}")
+
+                    # 覆盖模式下，返回的 path 必须是我们要的那个。不等于就说明
+                    # rtype 没被认（或百度改了行为），云端刚多了一个改名副本：
+                    # 删掉它再报错，别把「旧文件 + 新副本」留在目录里。
+                    created = str(data.get("path") or "")
+                    if (create_rtype == CREATE_RTYPE_OVERWRITE and created
+                            and self.normalize_path(created)
+                            != self.normalize_path(remote_path)):
+                        logger.error(
+                            "create 声称覆盖，但百度返回了改名路径 %s（期望 %s），"
+                            "已删除该副本", created, remote_path)
+                        try:
+                            await self.delete_file(created)
+                        except Exception as del_exc:  # noqa: BLE001 - 删不掉也要报错
+                            logger.warning("清理改名副本 %s 失败：%s",
+                                           created, del_exc)
+                        raise RuntimeError(
+                            f"create 返回了改名路径 {created}，覆盖未生效")
                     return True
 
             return await run_with_abort(_do, abort, "合并请求已取消")
