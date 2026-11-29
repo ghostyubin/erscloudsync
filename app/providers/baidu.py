@@ -13,6 +13,7 @@ import logging
 import os
 import time
 import math
+from collections import OrderedDict
 from typing import Optional
 from urllib.parse import urlencode
 
@@ -144,6 +145,7 @@ _ERRNO_HINTS = {
     -1: "权益已过期", -3: "文件不存在", -6: "身份验证失败",
     -7: "文件或目录名错误或无权访问", -8: "文件或目录已存在",
     -9: "文件或目录不存在", 2: "参数错误",
+    10: "创建文件失败（分片不完整或大小不符）",
     111: "有其它异步任务正在执行",
     31023: "参数错误", 31024: "没有访问权限", 31034: "命中接口频控",
     31045: "access_token 验证未通过", 31061: "文件已存在",
@@ -185,6 +187,79 @@ def _sync_transfer_progress(transfer, total: int, file_size: int) -> None:
     """
     if transfer is not None:
         transfer.transferred = max(0, min(total, file_size))
+
+
+
+# ---------------------------------------------------------------------------
+# uploadid 续传缓存（内存态，进程退出一律作废）
+# ---------------------------------------------------------------------------
+# 2026-11-29 对 xpan 实测得到的三条事实（三轮 15 个断言，见
+# docs/resume-2026-11-29.md）：
+#   1. 不带 uploadid 再 precreate 会开一个**新会话**，之前传的分片全部作废
+#      —— 这就是「重试一次就白传 13MB」的根因；
+#   2. 带上原来的 uploadid 再 precreate，返回同一个 uploadid，而 block_list
+#      变成「还缺哪几片」（传完 0 号片后是 [1]）；
+#   3. 空闲 300 秒后仍然有效，且 create 是幂等的（成功后再 create 不产生副本）。
+# 所以只要记住 uploadid，重试就只补缺片。
+#
+# 这里刻意只放内存：覆盖「同一条 uploadid 线上分片超时、create 超时重来」
+# 这些主场景，代价是「容器重启 → 退化成现在的全量重传」。不用建表、不用
+# 过期清理任务、不会出现「数据库里一条陈旧记录把文件永久卡住」。
+RESUME_TTL = 600.0        # 记录保留 10 分钟（实测 300s 仍可用，再留一倍余量）
+RESUME_MAX_ENTRIES = 64   # 并发文件数是个位数，64 条足够，超出丢最旧的
+
+
+class _ResumeRecord:
+    """一次 precreate 留下的会话句柄。只存元数据，不碰文件、不留路径依赖。"""
+
+    __slots__ = ("uploadid", "num_blocks", "block_size", "size", "at")
+
+    def __init__(self, uploadid: str, num_blocks: int, block_size: int,
+                 size: int):
+        self.uploadid = uploadid
+        self.num_blocks = num_blocks
+        self.block_size = block_size
+        self.size = size
+        self.at = time.time()
+
+
+_RESUME_STORE: "OrderedDict[str, _ResumeRecord]" = OrderedDict()
+
+
+def _resume_key(remote_path: str, file_size: int,
+                block_md5_list: list) -> str:
+    """续传指纹：远端路径 + 文件大小 + 分片 MD5 列表。
+
+    带 MD5 列表是为了让「源文件被改过」自动失效：内容一变列表就变，指纹
+    对不上，不会把旧文件的分片拼进新文件（那种错误 create 也会放过，
+    因为百度不校验 size，见实测 G8）。
+    """
+    digest = hashlib.md5("|".join(block_md5_list).encode()).hexdigest()
+    return f"{remote_path}\x00{file_size}\x00{digest}"
+
+
+def _resume_get(key: str) -> Optional[_ResumeRecord]:
+    now = time.time()
+    # 惰性清理：取用时顺手丢掉过期的，省掉一个后台清理任务。
+    for k in [k for k, r in _RESUME_STORE.items() if now - r.at > RESUME_TTL]:
+        _RESUME_STORE.pop(k, None)
+    rec = _RESUME_STORE.get(key)
+    if rec is not None:
+        rec.at = now
+        _RESUME_STORE.move_to_end(key)
+    return rec
+
+
+def _resume_put(key: str, rec: _ResumeRecord) -> None:
+    rec.at = time.time()
+    _RESUME_STORE[key] = rec
+    _RESUME_STORE.move_to_end(key)
+    while len(_RESUME_STORE) > RESUME_MAX_ENTRIES:
+        _RESUME_STORE.popitem(last=False)
+
+
+def _resume_drop(key: str) -> None:
+    _RESUME_STORE.pop(key, None)
 
 
 
@@ -320,6 +395,10 @@ class BaiduProvider(CloudProvider):
         # False = 已被拒、本实例后续一律走 multipart POST。
         self._superfile_put: Optional[bool] = (
             None if BAIDU_DYNAMIC_UPLOAD else False)
+        # 上一轮 _chunked_upload_once 是否用到了一个续传 uploadid。
+        # 只有「复用了旧会话」才值得在 31355 之后重新开一轮；全新会话报
+        # 会话失效时整轮重传只是白等。每次 _chunked_upload_once 都会重置。
+        self._resume_used: bool = False
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -830,7 +909,40 @@ class BaiduProvider(CloudProvider):
     async def _chunked_upload(self, local_path: str, remote_path: str,
                                file_size: int, progress_callback=None,
                                _transfer=None, abort=None) -> bool:
-        """Upload a large file using the precreate/upload/create flow."""
+        """分片上传（precreate → 分片 → create），带 uploadid 续传。
+
+        重试时复用上一轮的 uploadid，只补云端还缺的分片；会话已经作废
+        （create 报 31355/31500）时丢掉记录、裸 precreate 重开一轮，成本
+        等于原来的「整文件重传」，不会更差。只重来一次，不循环。
+        """
+        self._resume_used = False
+        try:
+            return await self._chunked_upload_once(
+                local_path, remote_path, file_size, progress_callback,
+                _transfer=_transfer, abort=abort)
+        except _UploadSessionLost as exc:
+            if not self._resume_used:
+                # 全新会话也报「会话失效」：要么服务端刚把会话清了，要么
+                # 是别的问题。再整轮重传一次只是白等，交给上层退避。
+                raise
+            logger.warning(
+                "uploadid 已失效，重新开一整轮（整文件重传）：%s（%.1fMB，%s）",
+                os.path.basename(remote_path), file_size / 1048576, exc)
+            # 界面退回 0：这一轮传的字节确实全作废了，不能停在续传后的百分比。
+            _sync_transfer_progress(_transfer, 0, file_size)
+            if _transfer is not None:
+                _transfer.phase = "transferring"
+            if progress_callback:
+                await progress_callback(0, file_size)
+            # 记录已在 31355 分支里删掉，这里拿到的必然是全新会话。
+            return await self._chunked_upload_once(
+                local_path, remote_path, file_size, progress_callback,
+                _transfer=_transfer, abort=abort)
+
+    async def _chunked_upload_once(self, local_path: str, remote_path: str,
+                                   file_size: int, progress_callback=None,
+                                   _transfer=None, abort=None) -> bool:
+        """上传一轮（precreate → 分片 → create），读写续传记录。"""
         # 分片大小按文件大小分档，保证片数 <= MAX_BLOCK_COUNT。
         # 切不下就直接抛可读错误：绝不先白传 8GiB 再让第 2049 片报 31299。
         block_size = block_size_for(file_size)
@@ -862,6 +974,16 @@ class BaiduProvider(CloudProvider):
             # no-op and only the final create runs.
             block_md5_list = [EMPTY_FILE_MD5]
 
+        # 续传指纹：路径 + 大小 + 分片 MD5 列表。源文件改过，列表就变，
+        # 记录自动对不上，不会把旧文件的分片拼进新文件。
+        resume_key = _resume_key(remote_path, file_size, block_md5_list)
+        resume = _resume_get(resume_key)
+        if resume is not None and (resume.num_blocks != num_blocks
+                                   or resume.size != file_size):
+            resume = None
+        # 给外层看：这一轮到底有没有复用旧会话（决定 31355 后要不要重来一轮）。
+        self._resume_used = resume is not None
+
         # 1. Precreate (retried — a hiccup here would otherwise fail the
         # whole file before a single byte is sent)
         await self._ensure_token()
@@ -876,9 +998,13 @@ class BaiduProvider(CloudProvider):
             "block_list": json.dumps(block_md5_list),
             "autoinit": 1,
         }
+        if resume is not None:
+            # 带上原来的 uploadid：百度复用同一个会话，不走全新会话，
+            # 返回的 block_list 就是「还缺哪几片」。不带它 = 前功尽弃。
+            precreate_data["uploadid"] = resume.uploadid
         session = await self._get_session()
 
-        async def do_precreate() -> str:
+        async def do_precreate():
             async with session.post(f"{PAN_API_BASE}/file", params=params,
                                      data=precreate_data) as resp:
                 # Precreate uses xpan endpoint which returns proper JSON
@@ -892,10 +1018,52 @@ class BaiduProvider(CloudProvider):
                 created_uploadid = data.get("uploadid")
                 if not created_uploadid:
                     raise RuntimeError(f"No uploadid in precreate response: {data}")
-                return created_uploadid
+                return created_uploadid, data.get("block_list")
 
-        uploadid = await retry_async(
+        uploadid, raw_blocks = await retry_async(
             do_precreate, what=f"precreate {os.path.basename(remote_path)}")
+
+        # 云端返回的 block_list 是「还需要上传的 partseq」，不是 MD5 列表：
+        # 全新会话返回 [0, 1, ...全部]，带 uploadid 的续传只返回缺的几片
+        # （实测传完 0 号片后是 [1]）。用它替代 range(num_blocks) 决定传哪些
+        # 片——续传的主干逻辑就这一行，也不需要再算差集。
+        if raw_blocks is None:
+            # 理论上一定有；万一没有，就按「全都要传」处理，行为等于旧版。
+            to_send = list(range(num_blocks))
+        else:
+            if isinstance(raw_blocks, str):
+                try:
+                    raw_blocks = json.loads(raw_blocks)
+                except json.JSONDecodeError:
+                    raw_blocks = None
+            try:
+                picked = set()
+                for b in (raw_blocks or []):
+                    i = int(b)
+                    # 空文件时 num_blocks=0 但 block_list 可能是 [0]：
+                    # 越界的 partseq 一律丢掉，正好落到「没有分片要传」。
+                    if 0 <= i < num_blocks:
+                        picked.add(i)
+                to_send = sorted(picked)
+            except (TypeError, ValueError):
+                to_send = list(range(num_blocks))
+
+        if not to_send and num_blocks and resume is None:
+            # 全新会话本该返回全部 partseq；万一返回空（接口形态变了、或者
+            # 服务端偷懒），按「全都要传」处理——宁可多传一遍，也不要
+            # 直接 create 撞上 errno 10（分片不完整）再整轮重来。
+            to_send = list(range(num_blocks))
+
+        # 记下这一轮的会话：分片超时、create 超时之后都能靠它续上。
+        # uploadid 以云端返回的为准（理论上和传进去的一样）。
+        _resume_put(resume_key, _ResumeRecord(
+            uploadid, num_blocks, block_size, file_size))
+
+        if resume is not None and len(to_send) < num_blocks:
+            logger.info(
+                "续传命中 %s：云端已有 %d/%d 片，本次只补 %d 片（uploadid 复用）",
+                os.path.basename(remote_path), num_blocks - len(to_send),
+                num_blocks, len(to_send))
 
         # 2. 上传域名：locateupload 按当前出口 IP 挑最近的服务器。
         #    固定走 d.pcs.baidu.com 在移动网络/长连接下更容易被掐。
@@ -909,6 +1077,18 @@ class BaiduProvider(CloudProvider):
         last_idx = num_blocks - 1
         # 尾片的实际大小（余数片），用来判断「这一片是不是已经发完了」。
         tail_bytes = max(1, file_size - last_idx * block_size)
+
+        # 已经在云端的片直接计入进度：续传时界面不该又从 0% 爬一遍，
+        # 否则用户会以为「刚才传的全丢了」。
+        pending = set(to_send)
+
+        def _block_len(i: int) -> int:
+            return block_size if i < last_idx else tail_bytes
+
+        if num_blocks:
+            state["total"] = sum(_block_len(i) for i in range(num_blocks)
+                                 if i not in pending)
+            _sync_transfer_progress(_transfer, state["total"], file_size)
 
         # 最后一片的字节先挂着（state["tail"]），拿到回执才并入。
         # 「字节满 = 100%」这条兜底本身没错，但它分不清「发出去了」和「云端
@@ -980,22 +1160,25 @@ class BaiduProvider(CloudProvider):
                 if _transfer is not None:
                     _transfer.phase = "transferring"
 
-        # 4. 先单独传 0 号分片，用来确认「PUT 裸 body」是否被这套凭据接受。
+        # 4. 先单独传一片，用来确认「PUT 裸 body」是否被这套凭据接受。
         #    失败就整轮回退到 multipart POST，并记住这个结论（实例级），
-        #    后面的文件不再重试 PUT；成功则从 1 号分片开始并发。
+        #    后面的文件不再重试 PUT；成功则剩下的片并发传。
         #    这里捕获所有异常而不是只看某一类：multipart 是验证过可用的老路径，
         #    与其猜 PUT 为什么不通，不如直接退回去。
+        #    原来固定用 0 号片试传；续传时 0 号片可能已经在云端，所以改用
+        #    「第一个还没传的分片」。
         use_put = bool(self._superfile_put)
-        start_index = 0
-        if num_blocks and self._superfile_put is None:
+        if to_send and self._superfile_put is None:
+            probe_idx = to_send[0]
             with open(local_path, "rb") as fh:
+                fh.seek(probe_idx * block_size)
                 head_block = fh.read(block_size)
             try:
-                await upload_block_with_retry(0, head_block, use_put=True,
-                                              probe=True)
+                await upload_block_with_retry(probe_idx, head_block,
+                                              use_put=True, probe=True)
                 self._superfile_put = True
                 use_put = True
-                start_index = 1
+                to_send = to_send[1:]
             except TransferAborted:
                 # 用户取消不是「PUT 不被支持」的证据，别把它记成实例结论，
                 # 更别带着这个错误结论回退去传 multipart。
@@ -1010,15 +1193,18 @@ class BaiduProvider(CloudProvider):
                 # 而 d.pcs.baidu.com + multipart 是验证过能用的老路径。
                 # 闭包在调用时才读 upload_block，改这里对后续分片即刻生效。
                 upload_base = PCS_API_BASE
-                state["total"] -= written[0]
-                written[0] = 0
-                _sync_transfer_progress(_transfer, state["total"], file_size)
+                state["total"] -= written[probe_idx]
+                if probe_idx == last_idx:
+                    state["tail"] = 0
+                written[probe_idx] = 0
+                _sync_transfer_progress(
+                    _transfer, state["total"] - state["tail"], file_size)
 
         # Bounded worker pool. Each worker opens its own file handle so no
         # handle is ever seeked from two coroutines at once, and memory stays
         # bounded at (workers * block_size).
         queue: asyncio.Queue = asyncio.Queue()
-        for i in range(start_index, num_blocks):
+        for i in to_send:
             queue.put_nowait(i)
 
         # 内部分片工作池的停止信号。别和上面的 ``abort``（用户的取消信号）
@@ -1053,7 +1239,7 @@ class BaiduProvider(CloudProvider):
                             min(state["total"], file_size), file_size)
 
         worker_count = max(1, min(upload_concurrency, worker_limit,
-                                  num_blocks - start_index))
+                                  len(to_send) or 1))
         # return_exceptions=True：取消是「全体同时中断」，没有它，第一个
         # TransferAborted 会被 gather 抛出去，剩下的 worker 变成没人收的
         # 后台任务，异常被 asyncio 记成 "never retrieved" 噪音。
@@ -1112,6 +1298,14 @@ class BaiduProvider(CloudProvider):
                         if errno in SESSION_LOST_ERRNOS:
                             raise _UploadSessionLost(
                                 f"create errno {errno}（uploadid 已失效）")
+                        if errno == 10:
+                            # 分片不完整（实测 2026-11-29 B3：缺一片直接 create
+                            # 就是这个码）。别整文件重传：上面的续传记录留着，
+                            # 上层重试时 precreate 会只列出缺的那几片。
+                            logger.warning(
+                                "create errno 10（分片不完整）：%s，"
+                                "保留 uploadid，重试只补缺片",
+                                os.path.basename(remote_path))
                         raise RuntimeError(f"Create failed: {_errno_text(data)}")
                     return True
 
@@ -1123,12 +1317,15 @@ class BaiduProvider(CloudProvider):
         create_started = time.time()
         try:
             try:
-                return await _create_once()
+                ok = await _create_once()
             except TransferAborted:
                 # 用户点的跳过/暂停，和合并成败无关。
                 raise
             except (asyncio.TimeoutError, aiohttp.ClientError, OSError,
                     _UploadSessionLost) as exc:
+                if isinstance(exc, _UploadSessionLost):
+                    # 会话死了，这条记录只会让人白传下一次，立刻丢掉。
+                    _resume_drop(resume_key)
                 # 超时 / 断连 / uploadid 失效：**请求**失败了，但云端很可能
                 # 已经把文件合并好了，只是回执没回来。花一次列目录确认，
                 # 比整文件重传 13MB 便宜得多（实测 130s 那一例就是这情况）。
@@ -1142,6 +1339,7 @@ class BaiduProvider(CloudProvider):
                         "create 报错（%s: %s），但云端已有 %s（%.1fMB），"
                         "按成功处理", type(exc).__name__, exc,
                         os.path.basename(remote_path), file_size / 1048576)
+                    _resume_drop(resume_key)
                     return True
                 raise
         finally:
@@ -1152,6 +1350,9 @@ class BaiduProvider(CloudProvider):
                     os.path.basename(remote_path), cost, num_blocks,
                     file_size / 1048576)
 
+        # 合并成功：会话已经用完，留着只会让「同名文件重新上传」误续传。
+        _resume_drop(resume_key)
+        return ok
 
     async def download_file(self, remote_path: str, local_path: str,
                             progress_callback=None, abort=None) -> bool:
