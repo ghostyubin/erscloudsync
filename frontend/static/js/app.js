@@ -984,10 +984,8 @@ const App = {
         document.getElementById('task-exclude').value = '';
         document.getElementById('task-max-size').value = '0';
         document.getElementById('task-enc-enabled').checked = false;
+        this._resetEncFields();
         this.onEncToggle();
-        document.getElementById('task-enc-warn').style.display = 'none';
-        const keyLinkNew = document.getElementById('task-enc-key-link');
-        if (keyLinkNew) keyLinkNew.style.display = 'none';
         document.getElementById('task-interval').value = '30';
         document.querySelector('input[name="sync-mode"][value="bidirectional"]').checked = true;
         document.querySelector('input[name="schedule-type"][value="scheduled"]').checked = true;
@@ -1000,7 +998,6 @@ const App = {
                 data.connections.map(c => `<option value="${c.id}">${this.escape(c.name)} (${c.type})</option>`).join('');
         } catch (e) { this.toast('加载连接失败', 'error'); }
         document.getElementById('task-ignored-group').style.display = 'none';
-        await this.loadCryptoSettings();
         this.openModal('modal-task');
     },
 
@@ -1016,8 +1013,8 @@ const App = {
         document.getElementById('task-exclude').value = task.filter_exclude || '';
         document.getElementById('task-max-size').value = task.max_file_size || 0;
         document.getElementById('task-enc-enabled').checked = !!task.enc_enabled;
+        this._resetEncFields();
         this.onEncToggle();
-        document.getElementById('task-enc-warn').style.display = 'none';
         const keyLink = document.getElementById('task-enc-key-link');
         if (keyLink) keyLink.style.display = task.enc_enabled ? '' : 'none';
         document.getElementById('task-interval').value = (task.schedule_interval || 1800) / 60;
@@ -1034,7 +1031,18 @@ const App = {
                 data.connections.map(c => `<option value="${c.id}" ${c.id === task.connection_id ? 'selected' : ''}>${this.escape(c.name)} (${c.type})</option>`).join('');
         } catch (e) {}
         await this._renderIgnoredList(id);
-        await this.loadCryptoSettings();
+        // 这个任务的密钥在本机可能解不开（换过机器、enc.key 丢了）。这时候
+        // 密码框得说明"填原密码解锁"，否则用户会以为只能改密码。
+        try {
+            const detail = await this.api('GET', `/api/tasks/${id}`);
+            const st = detail.enc_status || {};
+            const hint = document.getElementById('task-enc-password-hint');
+            if (hint && task.enc_enabled && !st.auto_unlock) {
+                hint.innerHTML = '这台机器上没有这个任务的自动解锁副本，'
+                    + '请在这里输入<strong>原密码</strong>解锁（填原密码 = 解锁，'
+                    + '填新密码 = 改密码，两者都会重新导出密钥文件）。';
+            }
+        } catch (e) { /* 拿不到状态就用默认文案 */ }
         this.openModal('modal-task');
     },
 
@@ -1059,16 +1067,38 @@ const App = {
         }
         if (keyDesc) {
             keyDesc.textContent = downloadOnly
-                ? ' 这个任务的私钥可以离线解同一目录下的密文。'
-                : ' 每个加密任务的私钥会在创建时自动下载一次。';
+                ? ' 这个任务的密钥文件可以离线解同一目录下的密文。'
+                : ' 每个加密任务的密钥文件会在保存时自动下载一次。';
         }
     },
 
-    /* 勾了加密才有必要提示「还没设置密码」。 */
+    /* 每次打开任务弹窗都清空密码框：编辑已有加密任务时留空 = 不改密码。 */
+    _resetEncFields() {
+        const pw = document.getElementById('task-enc-password');
+        const hint = document.getElementById('task-enc-password-hint');
+        const editing = !!this.editingTaskId;
+        if (pw) {
+            pw.value = '';
+            pw.placeholder = editing
+                ? '输入新密码（留空表示不改）'
+                : '设置加密密码（至少 8 位）';
+        }
+        if (hint) {
+            hint.innerHTML = editing
+                ? '留空表示保持现有密码不变。如果这台机器上没有自动解锁副本，'
+                  + '在这里输入<strong>原密码</strong>就能解锁——原密码同时也是当前密码，'
+                  + '填它等于解锁、填别的等于改密码。'
+                : '密码忘了就解不开。保存后会下载一个<strong>密钥文件</strong>，'
+                  + '那个文件同样能解密，请离线保存。';
+        }
+    },
+
     onEncToggle() {
         const on = !!(document.getElementById('task-enc-enabled') || {}).checked;
+        const pwRow = document.getElementById('task-enc-password-row');
         const keyRow = document.getElementById('task-enc-key-row');
         const keyLink = document.getElementById('task-enc-key-link');
+        if (pwRow) pwRow.style.display = on ? '' : 'none';
         if (keyRow) keyRow.style.display = on ? '' : 'none';
         if (keyLink && !on) keyLink.style.display = 'none';
         if (on) this.onSyncModeChange();
@@ -1086,10 +1116,23 @@ const App = {
         const exclude = document.getElementById('task-exclude').value.trim();
         const maxSizeMB = parseInt(document.getElementById('task-max-size').value) || 0;
         const encEnabled = !!document.getElementById('task-enc-enabled').checked;
-        if (encEnabled && !this.cryptoReady) {
-            document.getElementById('task-enc-warn').style.display = 'block';
-            this.toast('请先到「全局设置 → 客户端加密」设置密码', 'warning');
+        const encPassword = ((document.getElementById('task-enc-password') || {}).value || '').trim();
+        if (encPassword && encPassword.length < 8) {
+            this.toast('加密密码至少 8 位', 'warning');
             return;
+        }
+        if (encEnabled && !this.editingTaskId && !encPassword) {
+            this.toast('开启加密要设置一个密码（至少 8 位）', 'warning');
+            return;
+        }
+        if (encEnabled && this.editingTaskId) {
+            // 原来是明文任务、现在刚勾上加密：这时候也必须给密码，否则会留下
+            // 一个「开了加密却没密钥」的任务，第一次同步才报错。
+            const old = this.tasks.find(t => t.id === this.editingTaskId) || {};
+            if (!old.enc_enabled && !encPassword) {
+                this.toast('这个任务还没有加密密码，请设置一个', 'warning');
+                return;
+            }
         }
         if (!name || !connectionId || !localPath) { this.toast('请填写名称、连接和本地目录', 'warning'); return; }
         const payload = {
@@ -1100,6 +1143,7 @@ const App = {
             max_file_size: maxSizeMB * 1024 * 1024,
             enc_enabled: encEnabled,
         };
+        if (encEnabled && encPassword) payload.enc_password = encPassword;
         try {
             let r;
             if (this.editingTaskId) {
@@ -1109,11 +1153,11 @@ const App = {
                 r = await this.api('POST', '/api/tasks', payload);
                 this.toast('任务已创建', 'success');
             }
-            // 开加密的任务会顺带把「私钥文件」给出来。密码忘了就只剩它了，
+            // 开加密的任务会顺带把「密钥文件」给出来。密码忘了就只剩它了，
             // 所以必须让用户存下来。
             if (r && r.private_key) {
                 this._saveJson(r.private_key, `baudusync-task-${r.private_key.task_id}-key.json`);
-                this.toast('已导出任务私钥，请离线保存（忘了密码就靠它）', 'success');
+                this.toast('已导出任务密钥文件，请离线保存（忘了密码就靠它）', 'success');
             } else if (r && r.key_error) {
                 this.toast(r.key_error, 'warning');
             }
@@ -1125,13 +1169,13 @@ const App = {
     async exportTaskKey() {
         const id = this.editingTaskId;
         if (!id) return;
-        const pw = window.prompt('重新导出这个任务的私钥需要确认密码。\n' +
+        const pw = window.prompt('重新导出这个任务的密钥文件需要确认密码。\n' +
                                  '（这个文件等于该任务全部云端文件的解密权）');
         if (!pw) return;
         try {
             const r = await this.api('POST', `/api/tasks/${id}/key`, { password: pw });
             this._saveJson(r, `baudusync-task-${r.task_id}-key.json`);
-            this.toast('私钥已导出，请离线保存', 'success');
+            this.toast('密钥文件已导出，请离线保存', 'success');
         } catch (e) { this.toast('导出失败: ' + e.message, 'error'); }
     },
 
@@ -1573,7 +1617,7 @@ const App = {
             const unkeyed = (r.bsenc || 0) - (r.with_keyblock || 0);
             if (unkeyed > 0) {
                 txt += `；其中 ${unkeyed} 个文件头里没有钥匙牌，`
-                     + `只能用任务私钥文件解，密码解不了`;
+                     + `只能用任务导出的密钥文件解，密码解不了`;
             }
             out.textContent = txt + '。';
         } catch (e) {
@@ -1618,8 +1662,8 @@ const App = {
                 }
             });
             const bits = [];
-            if (tasks.length) bits.push(`任务私钥 ${tasks.length} 把（任务 ${tasks.join('、')}）`);
-            if (bundle) bits.push(`密钥包 ${bundle} 份（仍需填密码）`);
+            if (tasks.length) bits.push(`任务密钥 ${tasks.length} 把（任务 ${tasks.join('、')}）`);
+            if (bundle) bits.push(`旧版密钥包 ${bundle} 份（仍需填密码）`);
             if (unknown) bits.push(`${unknown} 个认不出来`);
             info.textContent = `已选 ${files.length} 个文件：${bits.join('，')}。`;
         } catch (e) {
@@ -1792,7 +1836,6 @@ const App = {
             }
             if (s && s.notify) this._applyNotifySettings(s.notify, s.limits || {});
         } catch (e) { /* settings optional */ }
-        this.loadCryptoSettings();
         await connPromise;
     },
 
@@ -1834,159 +1877,6 @@ const App = {
             digestHours.min = lim.min;
             digestHours.max = lim.max;
             digestHours.value = n.digest_hours == null ? 6 : n.digest_hours;
-        }
-    },
-
-    /* ---- 客户端加密 ---- */
-    async loadCryptoSettings() {
-        try {
-            this._applyCryptoState(await this.api('GET', '/api/system/crypto'));
-        } catch (e) { /* 加密状态拿不到不该影响其它设置 */ }
-    },
-
-    _applyCryptoState(st) {
-        if (!st) return;
-        const el = id => document.getElementById(id);
-        const badge = el('setting-crypto-state');
-        const initialized = !!st.initialized;
-        const unlocked = !!st.unlocked;
-        // 任务表单要用它决定「加密」能不能勾
-        this.cryptoReady = initialized && unlocked;
-
-        const show = (id, on) => { const n = el(id); if (n) n.style.display = on ? '' : 'none'; };
-        // 没设置过密码 → 只给「设置密码」；设置过但自动解锁失败 → 给「解锁」
-        show('setting-crypto-setup-row', !initialized);
-        show('setting-crypto-setup-btn', !initialized);
-        show('setting-crypto-unlock-row', initialized && !unlocked);
-        show('setting-crypto-unlock-btn', initialized && !unlocked);
-        const unlLabel = document.querySelector('#setting-crypto-unlock-row span');
-        if (unlLabel) unlLabel.textContent = '输入密码解锁';
-        show('setting-crypto-change-btn', initialized && unlocked);
-        show('setting-crypto-export-btn', initialized && unlocked);
-
-        if (badge) {
-            let text = '未设置', color = 'var(--text-secondary)';
-            if (initialized && unlocked) { text = '已启用'; color = 'var(--color-success)'; }
-            else if (initialized) { text = '待解锁'; color = 'var(--color-warning)'; }
-            if (st.tasks) text += ` · ${st.tasks} 个任务`;
-            badge.textContent = text;
-            badge.style.color = color;
-        }
-    },
-
-    _cryptoResult(msg, ok) {
-        const out = document.getElementById('setting-crypto-result');
-        if (!out) return;
-        out.textContent = msg || '';
-        out.style.color = ok ? 'var(--color-success)' : 'var(--color-danger)';
-    },
-
-    async setupCrypto() {
-        const input = document.getElementById('setting-crypto-password');
-        const pw = ((input && input.value) || '').trim();
-        if (pw.length < 8) {
-            this._cryptoResult('密码至少 8 位', false);
-            if (input) input.focus();
-            return;
-        }
-        if (!confirm('密码忘了就再也解不开云端的加密文件，本产品没有找回途径。\n\n确定用这个密码吗？')) return;
-        const btn = document.getElementById('setting-crypto-setup-btn');
-        if (btn) btn.disabled = true;
-        try {
-            const r = await this.api('POST', '/api/system/crypto/setup', { password: pw });
-            if (input) input.value = '';
-            this._applyCryptoState(r.state);
-            this._cryptoResult('已设置，重启后会自动继续同步', true);
-            this.toast('加密密码已设置', 'success');
-        } catch (e) {
-            this._cryptoResult(e.message, false);
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    },
-
-    async unlockCrypto() {
-        const input = document.getElementById('setting-crypto-unlock');
-        const pw = ((input && input.value) || '').trim();
-        if (!pw) { this._cryptoResult('请输入密码', false); return; }
-        const btn = document.getElementById('setting-crypto-unlock-btn');
-        if (btn) btn.disabled = true;
-        try {
-            const r = await this.api('POST', '/api/system/crypto/unlock', { password: pw });
-            if (input) input.value = '';
-            this._applyCryptoState(r.state);
-            this._cryptoResult(r.message || '已解锁', true);
-        } catch (e) {
-            this._cryptoResult(e.message, false);
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    },
-
-    toggleCryptoChange() {
-        const row = document.getElementById('setting-crypto-change-row');
-        const confirmBtn = document.getElementById('setting-crypto-change-confirm');
-        const open = !row || row.style.display === 'none';
-        if (row) row.style.display = open ? '' : 'none';
-        if (confirmBtn) confirmBtn.style.display = open ? '' : 'none';
-        this._cryptoResult('', true);
-    },
-
-    toggleCryptoExport() {
-        const row = document.getElementById('setting-crypto-export-row');
-        const btn = document.getElementById('setting-crypto-export-confirm');
-        const open = !row || row.style.display === 'none';
-        if (row) row.style.display = open ? '' : 'none';
-        if (btn) btn.style.display = open ? '' : 'none';
-        this._cryptoResult('', true);
-        if (open) {
-            const input = document.getElementById('setting-crypto-export-password');
-            if (input) input.focus();
-        }
-    },
-
-    /* 导出的这串东西 + 密码 = 全部文件的解密权，所以必须重输密码确认。 */
-    async exportCryptoKeys() {
-        const input = document.getElementById('setting-crypto-export-password');
-        const pw = ((input && input.value) || '').trim();
-        if (!pw) { this._cryptoResult('请输入密码', false); return; }
-        const btn = document.getElementById('setting-crypto-export-confirm');
-        if (btn) btn.disabled = true;
-        try {
-            const r = await this.api('POST', '/api/system/crypto/export', { password: pw });
-            if (input) input.value = '';
-            const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-            this._saveJson(r, `baudusync-keys-${stamp}.json`);
-            this.toggleCryptoExport();
-            this._cryptoResult(`已导出（${r.keys.length} 个任务的密钥），请连密码一起保管`, true);
-        } catch (e) {
-            this._cryptoResult(e.message, false);
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    },
-
-    async changeCryptoPassword() {
-        const oldEl = document.getElementById('setting-crypto-old');
-        const newEl = document.getElementById('setting-crypto-new');
-        const oldPw = ((oldEl && oldEl.value) || '').trim();
-        const newPw = ((newEl && newEl.value) || '').trim();
-        if (!oldPw) { this._cryptoResult('请输入原密码', false); return; }
-        if (newPw.length < 8) { this._cryptoResult('新密码至少 8 位', false); return; }
-        const btn = document.getElementById('setting-crypto-change-confirm');
-        if (btn) btn.disabled = true;
-        try {
-            const r = await this.api('POST', '/api/system/crypto/password',
-                                     { old: oldPw, new: newPw });
-            if (oldEl) oldEl.value = '';
-            if (newEl) newEl.value = '';
-            this.toggleCryptoChange();
-            this._applyCryptoState(r.state);
-            this._cryptoResult(r.message || '密码已更换', true);
-        } catch (e) {
-            this._cryptoResult(e.message, false);
-        } finally {
-            if (btn) btn.disabled = false;
         }
     },
 

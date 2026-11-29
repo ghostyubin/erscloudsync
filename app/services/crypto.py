@@ -17,14 +17,19 @@
   大小都要合法）。因为文件名不变，没法靠后缀区分明文和密文——「只加密新文件」
   意味着云端必然是混合的。
 * **密码忘了就永远打不开**，没有找回途径。所以密码要经 scrypt 派生（不是直接
-  当密钥用），数据库里只存 salt、验证块和被包裹的 KEK，明文密码不落库。
-* **改密码只重包裹 DEK**，不重传文件。salt / 验证块 / 所有任务的新包裹必须在
-  同一个事务里落地，否则崩溃会留下半新半旧、旧密码新密码都解不开的状态。
+  当密钥用），数据库里只存 salt 和被包裹的任务密钥，明文密码不落库。
+* **改密码只重包裹密钥**，不重传文件。salt / 新包裹必须在同一个事务里落地，
+  否则崩溃会留下半新半旧、旧密码新密码都解不开的状态。
 
-密钥层级：``密码 → scrypt → KEK → 包裹 → 每任务 DEK → 加密文件块``。
-为了让 NAS 无人值守，KEK 另有一份用密钥文件（``/config/enc.key``，0600）包裹的
-副本存在库里——所以备份数据库时如果没带上这个文件，光有库是解不开的；反过来，
-不想要自动解锁就把这个文件移走。
+密钥层级：每个任务各自一套 ``密码 → scrypt(salt) → KEK → 包裹 → DEK → 文件块``。
+密码设在任务上（和群晖 Cloud Sync 一样），不是全局一个——一个任务泄漏不影响
+别的任务。为了让 NAS 无人值守，每个任务的 DEK 另有一份用本机密钥文件
+（``/config/enc.key``，0600）封存的副本存在库里：备份数据库时如果没带上这个
+文件，光有库是解不开的；反过来，不想要自动解锁就把这个文件移走。
+
+**兼容**：早年是「一个全局密码 + 每任务 DEK」，老库里的任务没有 ``enc_salt``，
+代码里按 legacy 分支继续解；用户在任务里重设一次密码就地迁到任务级，文件不用
+重传（密文头里存的是当时的 salt，照样能解）。
 """
 
 from __future__ import annotations
@@ -359,43 +364,35 @@ def _unwrap(kek: bytes, packed: str, task_id: int) -> bytes:
 
 
 class Keyring:
-    """全局密码 + 每任务 DEK 的管理与内存缓存。"""
+    """每个任务一把密码、一把数据密钥；解出来的 DEK 缓存在内存里。
+
+    密钥层级（单任务内）::
+
+        任务密码 --scrypt(任务 salt)--> KEK --包裹--> DEK --加密每个文件块
+
+    ``tasks.enc_salt`` 是这个任务密码的盐，``tasks.enc_wrapped`` 是被 KEK
+    包裹的 DEK。文件头的钥匙牌里放的也是这两样，所以**只要记得密码，在哪台
+    机器上都能解密**，不依赖这套数据库。
+
+    ``tasks.enc_sealed`` 是同一把 DEK 用本机 ``/config/enc.key`` 封存的副本：
+    NAS 重启后不用有人守着输密码，同步能自己跑起来。把那文件移走就等于关掉
+    自动解锁，代价是每次重启都要到任务里重新输一次。
+
+    老库（``enc_salt`` 为空但有 ``enc_wrapped``）是「全局密码」时代建的：
+    那时所有任务共用一把 KEK。那批任务继续按老路子解，用户可以在任务里重新
+    设一次密码，就地迁到任务级——文件不用重传，密文头里存的是当时的 salt。
+    """
 
     def __init__(self) -> None:
-        self._kek: Optional[bytes] = None
         self._deks: dict[int, bytes] = {}
         self._blocks: dict[int, bytes] = {}
-        # 第一次上传时多个文件会同时进来要密钥。不串行化的话每个协程都会
-        # 生成一把不同的 DEK 并写库，后写的覆盖先写的——先写那批文件就永远
+        self._legacy_kek_cache: Optional[bytes] = None
+        # 并发上传时多个文件同时进来要密钥。不串行化的话每个协程都会生成
+        # 一把不同的 DEK 并写库，后写的覆盖先写的——先写那批文件就永远
         # 解不开了（实测并发 3 时会随机坏一个文件）。
         self._lock = asyncio.Lock()
 
-    # ---- 状态 ----
-    async def initialized(self) -> bool:
-        return bool(await db.db_get_setting(SALT_KEY, ""))
-
-    async def status(self) -> dict:
-        salt = await db.db_get_setting(SALT_KEY, "")
-        sealed = await db.db_get_setting(SEALED_KEY, "")
-        if not salt:
-            return {"initialized": False, "unlocked": False,
-                    "keyfile": KEYFILE.exists(),
-                    "message": "还没有设置加密密码"}
-        if not self._kek:
-            # 「有封存副本 + 有密钥文件」不等于「能解开」：换过机器、恢复过
-            # 数据库、或者改过密码导致两边对不上，都会让它们同时在却解不开。
-            # 真的试一次，别在界面上报假状态。
-            try:
-                await self.kek()
-            except CryptoError:
-                pass
-        return {
-            "initialized": True,
-            "unlocked": bool(self._kek),
-            "keyfile": KEYFILE.exists(),
-            "message": "" if self._kek or not sealed else "需要输入密码解锁",
-        }
-
+    # ---- 本机密钥文件 / 封存 ----
     def _read_keyfile(self, create: bool = False) -> Optional[bytes]:
         try:
             data = KEYFILE.read_bytes()
@@ -416,170 +413,203 @@ class Keyring:
         logger.info("已生成密钥文件 %s（备份数据库时记得一起备份）", KEYFILE)
         return data
 
-    async def _seal(self, kek: bytes, password: Optional[str] = None) -> None:
-        """把 KEK 用密钥文件里的 FK 包一份存库，实现无人值守自动解密。"""
+    def _seal_dek(self, dek: bytes) -> str:
+        """把 DEK 用本机 enc.key 封一份，供重启后自动解锁。"""
         fk = self._read_keyfile(create=True)
         if not fk:
-            return
+            return ""
         nonce = secrets.token_bytes(12)
-        blob = AESGCM(fk).encrypt(nonce, kek, b"bsenc-kek")
-        await db.db_set_setting(SEALED_KEY, _b64(nonce + blob))
+        return _b64(nonce + AESGCM(fk).encrypt(nonce, dek, b"bsenc-dek"))
+
+    def _open_sealed(self, sealed: str) -> Optional[bytes]:
+        if not sealed:
+            return None
+        fk = self._read_keyfile()
+        if not fk:
+            return None
+        try:
+            blob = _unb64(sealed)
+            return AESGCM(fk).decrypt(blob[:12], blob[12:], b"bsenc-dek")
+        except (InvalidTag, CryptoError):
+            return None
+
+    async def _global_salt(self) -> str:
+        """legacy 时代的全局 salt；老任务、老密文都还认它。"""
+        return await db.db_get_setting(SALT_KEY, "")
+
+    async def _legacy_kek(self) -> bytes:
+        if self._legacy_kek_cache:
+            return self._legacy_kek_cache
+        sealed = await db.db_get_setting(SEALED_KEY, "")
+        if not sealed:
+            raise KeyLocked("本机没有可用的自动解锁密钥，请到任务里输入密码解锁")
+        fk = self._read_keyfile()
+        if not fk:
+            raise KeyLocked(f"密钥文件 {KEYFILE.name} 不见了，请到任务里重新输入密码解锁")
+        blob = _unb64(sealed)
+        try:
+            self._legacy_kek_cache = AESGCM(fk).decrypt(
+                blob[:12], blob[12:], b"bsenc-kek")
+        except InvalidTag:
+            raise KeyLocked("密钥文件与数据库不匹配，请到任务里重新输入密码解锁")
+        return self._legacy_kek_cache
+
+    @staticmethod
+    def _salt_of(task: dict, global_salt: str) -> str:
+        return (task.get("enc_salt") or "").strip() or global_salt
+
+    async def _unwrap_with_password(self, task: dict, password: str,
+                                    global_salt: str = "") -> bytes:
+        """任务密码 + 该任务（或 legacy 全局）的 salt → DEK。"""
+        packed = (task.get("enc_wrapped") or "").strip()
+        if not packed:
+            raise CryptoError("这个任务还没有加密密钥")
+        password = (password or "").strip()
+        if not password:
+            raise CryptoError("请输入加密密码")
+        if not global_salt:
+            global_salt = await self._global_salt()
+        salt_b64 = self._salt_of(task, global_salt)
+        if not salt_b64:
+            raise CryptoError("这个任务缺少密钥参数，无法校验密码")
+        kek = await asyncio.to_thread(_derive, password, _unb64(salt_b64))
+        try:
+            return _unwrap(kek, packed, int(task["id"]))
+        except DecryptError:
+            raise CryptoError("密码不正确")
 
     # ---- 生命周期 ----
-    async def setup(self, password: str) -> dict:
-        if await self.initialized():
-            raise CryptoError("已经设置过加密密码，要改请用「更改密码」")
+    async def setup_task(self, task_id: int, password: str,
+                         old_password: str = "") -> dict:
+        """给任务设置或更改加密密码。
+
+        第一次设置会生成这把 DEK；改密码只重包裹**同一把** DEK，文件不用
+        重传。如果任务已有 wrapped 但本机打不开（enc.key 丢了、换过机器），
+        必须给 ``old_password``——直接生成新 DEK 会让这个任务之前加密的文件
+        永久解不开。
+        """
         password = (password or "").strip()
         if len(password) < MIN_PASSWORD:
             raise CryptoError(f"密码至少 {MIN_PASSWORD} 位")
-
-        salt = secrets.token_bytes(16)
-        kek = await asyncio.to_thread(_derive, password, salt)
-        verifier = AESGCM(kek).encrypt(b"\x00" * 12, VERIFY_PLAIN, None)
-        await db.db_set_setting(SALT_KEY, _b64(salt))
-        await db.db_set_setting(VERIFIER_KEY, _b64(verifier))
-        self._kek = kek
-        self._deks.clear()
-        self._blocks.clear()
-        await self._seal(kek, password)
-        return {"ok": True, "message": "加密密码已设置"}
-
-    async def unlock(self, password: str) -> dict:
-        salt = await db.db_get_setting(SALT_KEY, "")
-        if not salt:
-            raise CryptoError("还没有设置加密密码")
-        kek = await asyncio.to_thread(_derive, (password or "").strip(),
-                                      _unb64(salt))
-        verifier = await db.db_get_setting(VERIFIER_KEY, "")
-        if not verifier:
-            raise CryptoError("验证块丢失，无法校验密码")
-        try:
-            AESGCM(kek).decrypt(b"\x00" * 12, _unb64(verifier), None)
-        except InvalidTag:
-            return {"ok": False, "message": "密码不正确"}
-        self._kek = kek
-        self._deks.clear()
-        self._blocks.clear()
-        await self._seal(kek, (password or "").strip())
-        return {"ok": True, "message": "已解锁，之后重启会自动运行"}
-
-    async def export_bundle(self, password: str) -> dict:
-        """导出离线解密密钥包（给 tools/bsenc-decrypt.py 用）。
-
-        **光有密码和密文是解不开的**：密码只能推出 KEK，真正加密每个文件的
-        是随机的 DEK，它只以「被 KEK 包裹」的形式存在库里。所以要把 salt 和
-        包裹后的密钥一起带走，否则 NAS 一旦没了，密码也就废了。
-
-        必须重新输密码确认：这个文件等于把所有任务的解密权打包带走，不能让
-        一个开着页面的浏览器顺手导走。
-        """
-        salt = await db.db_get_setting(SALT_KEY, "")
-        if not salt:
-            raise CryptoError("还没有设置加密密码")
-        kek = await asyncio.to_thread(_derive, (password or "").strip(),
-                                      _unb64(salt))
-        verifier = await db.db_get_setting(VERIFIER_KEY, "")
-        if verifier:
-            try:
-                AESGCM(kek).decrypt(b"\x00" * 12, _unb64(verifier), None)
-            except InvalidTag:
-                raise CryptoError("密码不正确")
-
-        keys = []
-        for task in await db.db_list_tasks():
+        async with self._lock:
+            task = await db.db_get_task(task_id)
+            if not task:
+                raise CryptoError("任务不存在")
+            global_salt = await self._global_salt()
             packed = (task.get("enc_wrapped") or "").strip()
-            if not packed:
-                continue
-            _unwrap(kek, packed, int(task["id"]))   # 解不开就别导出坏包
-            keys.append({"task_id": int(task["id"]),
-                         "task_name": task.get("name") or "",
-                         "wrapped": packed})
-        if not keys:
-            raise CryptoError("还没有任务生成过加密密钥，导出的密钥包会是空的")
+            dek = (self._deks.get(task_id)
+                   or self._open_sealed(task.get("enc_sealed") or ""))
+            if dek is None and packed:
+                # 先试原密码，再试这次给的密码：enc.key 丢了的时候用户其实
+                # 是在"输原密码解锁"，他填的旧密码就在这里；真改密码时通常
+                # 也两个都填。两个都不对才报错——直接生成新 DEK 会让这个
+                # 任务之前加密的文件永久解不开。
+                for candidate in (old_password, password):
+                    if not (candidate or "").strip():
+                        continue
+                    try:
+                        dek = await self._unwrap_with_password(
+                            task, candidate, global_salt)
+                        break
+                    except CryptoError:
+                        continue
+                if dek is None:
+                    if (task.get("enc_salt") or "").strip():
+                        raise CryptoError(
+                            "这个任务已有的密钥在这台机器上解不开（enc.key 丢了或换过机器）。"
+                            "请填写原密码；直接换新密码会让之前加密的文件再也解不开")
+                    # legacy 任务：KEK 还封在库里，能用老路子解出来
+                    kek = await self._legacy_kek()
+                    dek = _unwrap(kek, packed, task_id)
+            if dek is None:
+                dek = secrets.token_bytes(KEY_SIZE)
+                logger.info("任务 %s 已生成新的数据密钥", task_id)
 
+            salt = secrets.token_bytes(16)
+            kek = await asyncio.to_thread(_derive, password, salt)
+            await db.db_update_task(
+                task_id,
+                enc_salt=_b64(salt),
+                enc_wrapped=_wrap(kek, dek, task_id),
+                enc_sealed=self._seal_dek(dek),
+                enc_key_id=1)
+            self._deks[task_id] = dek
+            self._blocks.pop(task_id, None)
+            return {"ok": True, "message": "加密密码已设置"}
+
+    async def unlock_task(self, task_id: int, password: str) -> dict:
+        """用密码解锁一个任务，并把这次解锁变成「自动解锁」。
+
+        legacy 任务在这里顺手迁到任务级：它的 salt 就是全局那把，填进
+        ``enc_salt`` 之后文件头里的钥匙牌不用变，老密文照旧能解。
+        """
+        async with self._lock:
+            task = await db.db_get_task(task_id)
+            if not task:
+                raise CryptoError("任务不存在")
+            global_salt = await self._global_salt()
+            dek = await self._unwrap_with_password(task, password, global_salt)
+            self._deks[task_id] = dek
+            self._blocks.pop(task_id, None)
+            updates = {"enc_key_id": 1}
+            salt_b64 = self._salt_of(task, global_salt)
+            if salt_b64 and (task.get("enc_salt") or "").strip() != salt_b64:
+                updates["enc_salt"] = salt_b64
+            sealed = self._seal_dek(dek)
+            if sealed:
+                updates["enc_sealed"] = sealed
+            await db.db_update_task(task_id, **updates)
+            return {"ok": True, "message": "已解锁"}
+
+    async def verify_task_password(self, task_id: int, password: str) -> bool:
+        task = await db.db_get_task(task_id)
+        if not task:
+            return False
+        try:
+            await self._unwrap_with_password(task, password)
+            return True
+        except CryptoError:
+            return False
+
+    # ---- 状态 ----
+    async def task_status(self, task: dict) -> dict:
+        task_id = int(task["id"])
+        fresh = await db.db_get_task(task_id) or task
+        salt_b64 = (fresh.get("enc_salt") or "").strip()
+        packed = (fresh.get("enc_wrapped") or "").strip()
+        legacy = not salt_b64 and bool(packed)
+        has_keyfile = self._read_keyfile() is not None
+        if legacy:
+            # 老任务靠全局那把封存副本自动解锁，不在任务行里
+            auto = has_keyfile and bool(await db.db_get_setting(SEALED_KEY, ""))
+        else:
+            auto = has_keyfile and bool((fresh.get("enc_sealed") or "").strip())
         return {
-            "format": "bsenc-keybundle",
-            "version": 1,
-            "app_version": APP_VERSION,
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "kdf": {"name": "scrypt", "n": SCRYPT_N, "r": SCRYPT_R,
-                    "p": SCRYPT_P, "length": KEY_SIZE, "salt": _b64(_unb64(salt))},
-            "verifier": verifier,
-            "keys": keys,
-            "note": "配合 tools/bsenc-decrypt.py 使用。里面是包裹后的任务密钥，"
-                    "仍需密码才能解开——但泄漏了它 + 密码就等于泄漏全部文件。",
+            "enabled": bool(int(fresh.get("enc_enabled") or 0)),
+            "has_password": bool(packed),
+            "legacy": legacy,
+            "auto_unlock": auto,
+            "unlocked": task_id in self._deks,
         }
 
-    async def change_password(self, old: str, new: str) -> dict:
-        async with self._lock:          # 别和正在生成密钥的同步撞上
-            return await self._change_password(old, new)
-
-    async def _change_password(self, old: str, new: str) -> dict:
-        salt = await db.db_get_setting(SALT_KEY, "")
-        if not salt:
-            raise CryptoError("还没有设置加密密码")
-        new = (new or "").strip()
-        if len(new) < MIN_PASSWORD:
-            raise CryptoError(f"新密码至少 {MIN_PASSWORD} 位")
-
-        old_kek = await asyncio.to_thread(_derive, (old or "").strip(),
-                                          _unb64(salt))
-        verifier = await db.db_get_setting(VERIFIER_KEY, "")
+    async def status(self) -> dict:
+        """全局概览（只给设置页展示，不再承载密钥）。"""
         try:
-            AESGCM(old_kek).decrypt(b"\x00" * 12, _unb64(verifier), None)
-        except InvalidTag:
-            return {"ok": False, "message": "原密码不正确"}
-
-        # 先把所有任务的 DEK 解出来，再换 salt 重包。任何一把解不开都在
-        # 这里就失败，此时还没写库，改密码等于没发生——比写了一半强得多。
-        unwrapped: list[tuple[int, bytes]] = []
-        for task in await db.db_list_tasks():
-            packed = (task.get("enc_wrapped") or "").strip()
-            if not packed:
-                continue
-            unwrapped.append((int(task["id"]), _unwrap(old_kek, packed, int(task["id"]))))
-
-        new_salt = secrets.token_bytes(16)
-        new_kek = await asyncio.to_thread(_derive, new, new_salt)
-        verifier = AESGCM(new_kek).encrypt(b"\x00" * 12, VERIFY_PLAIN, None)
-
-        # salt / 验证块 / 所有 wrapped 必须在同一个事务里落地，否则中途崩溃
-        # 会留下「新 salt + 部分旧 wrapped」，那部分任务就永久解不开了。
-        await db.db_rewrap_crypto(
-            SALT_KEY, _b64(new_salt),
-            VERIFIER_KEY, _b64(verifier),
-            [(task_id, _wrap(new_kek, dek, task_id)) for task_id, dek in unwrapped])
-
-        self._kek = new_kek
-        self._deks.clear()
-        self._blocks.clear()
-        await self._seal(new_kek)
-        return {"ok": True,
-                "message": f"密码已更换（{len(unwrapped)} 个任务的密钥已重包裹，文件没有重传）"}
+            tasks = await db.db_list_tasks()
+        except Exception:  # noqa: BLE001 - 状态展示不该失败
+            tasks = []
+        enc = [t for t in tasks if int(t.get("enc_enabled") or 0)]
+        return {
+            "tasks": len(enc),
+            "task_names": [t.get("name") or "" for t in enc[:5]],
+            "legacy": sum(1 for t in enc
+                          if not (t.get("enc_salt") or "").strip()
+                          and (t.get("enc_wrapped") or "").strip()),
+        }
 
     # ---- 取密钥 ----
-    async def kek(self) -> bytes:
-        if self._kek:
-            return self._kek
-        sealed = await db.db_get_setting(SEALED_KEY, "")
-        if not sealed:
-            raise KeyLocked("还没有可用的自动解锁密钥，请先在「全局设置 → 客户端加密」输入密码")
-        fk = self._read_keyfile()
-        if not fk:
-            raise KeyLocked(f"密钥文件 {KEYFILE.name} 不见了，请重新输入密码解锁")
-        blob = _unb64(sealed)
-        try:
-            self._kek = AESGCM(fk).decrypt(blob[:12], blob[12:], b"bsenc-kek")
-        except InvalidTag:
-            raise KeyLocked("密钥文件与数据库不匹配，请重新输入密码解锁")
-        return self._kek
-
     async def dek_for_task(self, task: dict) -> bytes:
-        """取任务的数据密钥，第一次用时生成并落库。
-
-        整个过程加锁，并且拿到锁之后重新读一次任务行：并发的第一个文件生成
-        密钥并写库后，其余文件必须解开这把已有的密钥，而不是再生成一把。
-        """
+        """取任务的数据密钥：先本机缓存，再 enc.key 封存，最后 legacy 全局。"""
         task_id = int(task["id"])
         cached = self._deks.get(task_id)
         if cached:
@@ -589,29 +619,28 @@ class Keyring:
             if cached:
                 return cached
             fresh = await db.db_get_task(task_id) or task
-            kek = await self.kek()
-            packed = (fresh.get("enc_wrapped") or "").strip()
-            if not packed:
-                dek = secrets.token_bytes(KEY_SIZE)
-                await db.db_update_task(task_id,
-                                        enc_wrapped=_wrap(kek, dek, task_id),
-                                        enc_key_id=1)
-                logger.info("任务 %s 已生成新的数据密钥", task_id)
-            else:
+            name = fresh.get("name") or task_id
+            dek = self._open_sealed((fresh.get("enc_sealed") or "").strip())
+            if dek is None:
+                packed = (fresh.get("enc_wrapped") or "").strip()
+                if not packed:
+                    raise KeyLocked(f"任务「{name}」还没设置加密密码")
+                if (fresh.get("enc_salt") or "").strip():
+                    raise KeyLocked(
+                        f"任务「{name}」的密钥在本机解不开，请到任务里输入密码解锁")
+                kek = await self._legacy_kek()
                 dek = _unwrap(kek, packed, task_id)
             self._deks[task_id] = dek
-            self._blocks.pop(task_id, None)     # 密钥变了，钥匙牌要重拼
+            self._blocks.pop(task_id, None)
             return dek
 
     async def block_for(self, task: dict) -> Optional[bytes]:
         """拼出写进文件头的「钥匙牌」，让只凭密码也能解密。
 
-        这里**恒定**附带，没有开关。曾经有过一个 ``crypto_include_keyblock``
-        设置可以关掉它，但那样一来密文就只有本机数据库（或拿着私钥文件的人）
-        能解，换台机器输同样的密码会报「密钥不对」——跨机器解密直接废掉，
-        省下的那 84 字节毫无意义。所以开关连同设置项一起删了。
+        这里**恒定**附带，没有开关：去掉它跨机器解密就不成立，省下的那
+        84 字节毫无意义。
 
-        返回 None 只在一种情况下发生：任务还没有包裹好的 DEK，或者还没设过
+        返回 None 只在两种情况下发生：任务还没有包裹好的密钥，或者还没设过
         密码（没有 salt），此时本来就无从拼装。
         """
         task_id = int(task["id"])
@@ -624,17 +653,18 @@ class Keyring:
                 return cached
             fresh = await db.db_get_task(task_id) or task
             packed = (fresh.get("enc_wrapped") or "").strip()
-            salt = await db.db_get_setting(SALT_KEY, "")
-            if not packed or not salt:
+            salt_b64 = (fresh.get("enc_salt") or "").strip() or await self._global_salt()
+            if not packed or not salt_b64:
                 return None
-            block = build_key_block(task_id, _unb64(salt), packed)
+            block = build_key_block(task_id, _unb64(salt_b64), packed)
             self._blocks[task_id] = block
             return block
 
     def task_keyfile(self, task: dict, dek: bytes) -> dict:
-        """一个任务的「私钥文件」内容，交给用户离线保管。
+        """一个任务的「密钥文件」内容，交给用户离线保管。
 
         拿到它就不需要密码、不需要数据库，能解开这个任务上传过的所有文件。
+        和群晖 Cloud Sync 导出的 key 是一个定位。
         """
         return {
             "format": "bsenc-taskkey",
@@ -646,7 +676,7 @@ class Keyring:
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "app_version": APP_VERSION,
             "note": "这个文件等于该任务全部云端文件的解密权，和密码同等重要。"
-                    "请离线保存；丢了密码时它是唯一的出路。",
+                    "请离线保存；忘了密码时它是唯一的出路。",
         }
 
     def forget_task(self, task_id: int) -> None:
@@ -656,20 +686,6 @@ class Keyring:
     def forget_blocks(self) -> None:
         """设置改了之后让钥匙牌缓存失效（不用重新派生 KEK）。"""
         self._blocks.clear()
-
-    async def verify_password(self, password: str) -> bool:
-        """只校验密码，不改任何状态（导出密钥前用）。"""
-        salt = await db.db_get_setting(SALT_KEY, "")
-        verifier = await db.db_get_setting(VERIFIER_KEY, "")
-        if not salt or not verifier:
-            return False
-        kek = await asyncio.to_thread(_derive, (password or "").strip(),
-                                      _unb64(salt))
-        try:
-            AESGCM(kek).decrypt(b"\x00" * 12, _unb64(verifier), None)
-            return True
-        except InvalidTag:
-            return False
 
 
 keyring = Keyring()
@@ -756,7 +772,7 @@ async def settle_download(staged: str, final: str,
         keys = await download_keys(task)
     if not keys:
         _remove(staged)
-        raise KeyLocked("云端的文件是加密的，请先在「全局设置 → 客户端加密」设置密码")
+        raise KeyLocked("云端的文件是加密的，请到对应任务里输入加密密码解锁")
 
     last: Optional[Exception] = None
     for key in keys:

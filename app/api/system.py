@@ -291,68 +291,12 @@ async def list_local_dirs(path: str = "", root: str = ""):
 # --------------------------------------------------------------------------
 # 客户端加密
 # --------------------------------------------------------------------------
-class CryptoPassword(BaseModel):
-    password: str
-
-
-class CryptoChange(BaseModel):
-    old: str
-    new: str
-
-
-async def _crypto_payload() -> dict:
-    state = await crypto.keyring.status()
-    try:
-        tasks = await db.db_list_tasks()
-    except Exception:  # noqa: BLE001 - 状态展示不该失败
-        tasks = []
-    enc_tasks = [t["name"] for t in tasks if int(t.get("enc_enabled") or 0)]
-    state["tasks"] = len(enc_tasks)
-    state["task_names"] = enc_tasks[:5]
-    return state
-
-
+# 加密密码现在设在每个任务上（见 app/api/tasks.py 的 create/update/unlock），
+# 全局这里只剩一个只读概览：哪些任务加密了、还有几个停在老的全局面密钥格式。
+# 曾经有 /crypto/setup、/crypto/unlock、/crypto/password、/crypto/export 四个
+# 端点，都随「全局密码」一起下线了——导出的 keybundle 和文件头里的钥匙牌内容
+# 重复，而后者才是跨机器解密真正在用的东西。
 @router.get("/crypto")
 async def crypto_status():
-    """加密是否已设置、是否已解锁、有几个任务在用。"""
-    return await _crypto_payload()
-
-
-@router.post("/crypto/setup")
-async def crypto_setup(req: CryptoPassword):
-    try:
-        result = await crypto.keyring.setup(req.password)
-    except crypto.CryptoError as exc:
-        raise HTTPException(400, str(exc))
-    return {**result, "state": await _crypto_payload()}
-
-
-@router.post("/crypto/unlock")
-async def crypto_unlock(req: CryptoPassword):
-    try:
-        result = await crypto.keyring.unlock(req.password)
-    except crypto.CryptoError as exc:
-        raise HTTPException(400, str(exc))
-    if not result.get("ok"):
-        raise HTTPException(400, result.get("message") or "密码不正确")
-    return {**result, "state": await _crypto_payload()}
-
-
-@router.post("/crypto/export")
-async def crypto_export(req: CryptoPassword):
-    """导出离线解密密钥包（tools/bsenc-decrypt.py 用）。必须重输密码。"""
-    try:
-        return await crypto.keyring.export_bundle(req.password)
-    except crypto.CryptoError as exc:
-        raise HTTPException(400, str(exc))
-
-
-@router.post("/crypto/password")
-async def crypto_change_password(req: CryptoChange):
-    try:
-        result = await crypto.keyring.change_password(req.old, req.new)
-    except crypto.CryptoError as exc:
-        raise HTTPException(400, str(exc))
-    if not result.get("ok"):
-        raise HTTPException(400, result.get("message") or "修改失败")
-    return {**result, "state": await _crypto_payload()}
+    """加密概览：几个任务开了加密、几个还是老格式。"""
+    return await crypto.keyring.status()

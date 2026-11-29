@@ -13,7 +13,7 @@
 
 * **密码**——当场解开文件头里的钥匙牌；改过密码之后，老文件要用当时的密码；
 * **导出的密钥文件**——任务里的 ``baudusync-task-N-key.json`` 里是明文数据
-  密钥，**不需要密码**；全局设置里导出的 ``bsenc-keybundle`` 里是仍被密码
+  密钥，**不需要密码**；旧版全局导出过的 ``bsenc-keybundle`` 里是仍被密码
   包着的密钥，得配密码。这是「密码忘了」和「文件头没钥匙牌」的出路。
 
 和同步引擎里的 ``settle_download`` 的分工：
@@ -190,9 +190,10 @@ def parse_keyfiles(items, password: str) -> dict[int, bytes]:
 
     认两种格式，都是本程序自己导出的：
 
-    * ``bsenc-taskkey``——任务详情里「重新导出本任务私钥」得到的
+    * ``bsenc-taskkey``——任务里「重新导出本任务密钥文件」得到的
       ``baudusync-task-N-key.json``。里面就是明文数据密钥，**不要密码**；
-    * ``bsenc-keybundle``——全局设置里「导出解密密钥包」得到的。里面是仍被
+    * ``bsenc-keybundle``——旧版「全局设置 → 客户端加密 → 导出解密密钥包」
+      得到的（该入口已下线，这里留着是为了老文件还能用）。里面是仍被
       密码包着的密钥，**必须配密码**才能展开。
 
     密钥包里个别密钥解不开就跳过，不让整份作废——「导出之后又改过密码」的
@@ -235,7 +236,7 @@ def parse_keyfiles(items, password: str) -> dict[int, bytes]:
             raise DecryptJobError(
                 f"第 {idx} 个文件不是本程序导出的密钥文件"
                 f"（format={fmt or '空'}）。要的是 baudusync-task-N-key.json，"
-                f"或者设置里「导出解密密钥包」得到的文件")
+                f"或者旧版导出的密钥包文件")
     return out
 
 
@@ -280,7 +281,7 @@ def verify_credentials(src: str, password: str, info: Optional[dict] = None,
         if info.get("task_ids"):
             raise DecryptJobError(
                 f"这些密文属于任务 {'、'.join(str(t) for t in info['task_ids'])}，"
-                f"和你给的密钥文件对不上。请换成对应任务导出的私钥，"
+                f"和你给的密钥文件对不上。请换成对应任务导出的密钥文件，"
                 f"或者填密码直接解")
         raise DecryptJobError(
             "给的密钥文件打不开这批密文，而且没填密码。请确认这个密钥文件是"
@@ -306,7 +307,7 @@ def verify_credentials(src: str, password: str, info: Optional[dict] = None,
         return
 
     raise DecryptJobError(
-        "这些文件头里没有钥匙牌（是很早以前的版本加密的），只能靠任务私钥"
+        "这些文件头里没有钥匙牌（是很早以前的版本加密的），只能靠任务密钥"
         "文件或密钥包解密，不能用密码直接解")
 
 
@@ -564,7 +565,7 @@ async def _one(job: Job, full: str, rel: str, size: int,
                 if not block:
                     raise ck.DecryptError(
                         "文件头里没有钥匙牌，手上的密钥也解不开它——"
-                        "请换成加密这台机器导出私钥（baudusync-task-N-key.json）")
+                        "请换成加密它的那台机器导出的密钥文件（baudusync-task-N-key.json）")
                 if not (password or "").strip():
                     raise ck.DecryptError(f"没有任务 {task_id} 的密钥文件，也没给密码")
                 ck_key = (task_id, block["salt"], block["wrapped"])

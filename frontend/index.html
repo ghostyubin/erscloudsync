@@ -259,73 +259,6 @@
                     </div>
                 </section>
 
-                <!-- 客户端加密：只加密内容，文件名和路径不变 -->
-                <section class="settings-section">
-                    <div class="settings-section-header">
-                        <div>
-                            <h2 class="settings-section-title">客户端加密</h2>
-                            <p class="settings-section-desc">
-                                开启加密的任务在上传前先在本地加密，网盘上只有密文，<strong>文件名和目录结构保持原样</strong>。
-                                下载时自动识别并解密，不需要手动操作。
-                            </p>
-                        </div>
-                        <span class="settings-badge" id="setting-crypto-state">未设置</span>
-                    </div>
-
-                    <div class="settings-field settings-field-block">
-                        <div class="settings-field-info">
-                            <p class="settings-field-desc">
-                                <strong>密码忘了就永远解不开</strong>，没有找回途径。密码经 scrypt 派生后只用来包裹每个任务的密钥，
-                                所以<strong>改密码不需要重新上传任何文件</strong>。为了让 NAS 重启后能自动继续同步，
-                                解锁用的密钥文件存在 <code>/config/enc.key</code>——备份数据库时请把它一起备份。
-                            </p>
-                        </div>
-
-                        <div class="notify-grid" id="setting-crypto-forms">
-                            <div class="notify-item notify-item-wide" id="setting-crypto-setup-row">
-                                <span>设置加密密码（至少 8 位）</span>
-                                <input type="password" id="setting-crypto-password" class="input"
-                                       placeholder="记住它，丢了数据就找不回来了" autocomplete="new-password">
-                            </div>
-                            <div class="notify-item notify-item-wide" id="setting-crypto-unlock-row" style="display:none;">
-                                <span>输入密码解锁</span>
-                                <input type="password" id="setting-crypto-unlock" class="input"
-                                       placeholder="密钥文件丢了或已锁定，需要手动解锁" autocomplete="new-password">
-                            </div>
-                            <div class="notify-item notify-item-wide" id="setting-crypto-change-row" style="display:none;">
-                                <span>更改密码（文件不用重传）</span>
-                                <div style="display:flex; gap:10px;">
-                                    <input type="password" id="setting-crypto-old" class="input"
-                                           placeholder="原密码" autocomplete="new-password">
-                                    <input type="password" id="setting-crypto-new" class="input"
-                                           placeholder="新密码，至少 8 位" autocomplete="new-password">
-                                </div>
-                            </div>
-                            <div class="notify-item notify-item-wide" id="setting-crypto-export-row" style="display:none;">
-                                <span>导出解密密钥包（需再输一次密码）</span>
-                                <input type="password" id="setting-crypto-export-password" class="input"
-                                       placeholder="密码确认后下载 keys.json，用于离线解密" autocomplete="current-password">
-                            </div>
-                            </div>
-                        </div>
-
-                        <div class="notify-actions">
-                            <button class="btn btn-primary settings-save" id="setting-crypto-setup-btn"
-                                    onclick="app.setupCrypto()">设置密码</button>
-                            <button class="btn btn-primary settings-save" id="setting-crypto-unlock-btn"
-                                    onclick="app.unlockCrypto()" style="display:none;">解锁</button>
-                            <button class="btn btn-secondary settings-save" id="setting-crypto-change-btn"
-                                    onclick="app.toggleCryptoChange()" style="display:none;">更改密码</button>
-                            <button class="btn btn-primary settings-save" id="setting-crypto-change-confirm"
-                                    onclick="app.changeCryptoPassword()" style="display:none;">确认更改</button>
-                            <button class="btn btn-secondary settings-save" id="setting-crypto-export-btn"
-                                    onclick="app.toggleCryptoExport()" style="display:none;">导出解密密钥</button>
-                            <button class="btn btn-primary settings-save" id="setting-crypto-export-confirm"
-                                    onclick="app.exportCryptoKeys()" style="display:none;">确认导出</button>
-                            <span class="notify-result" id="setting-crypto-result"></span>
-                        </div>
-                </section>
-
                 <section class="settings-section">
                     <div class="settings-section-header">
                         <div>
@@ -467,8 +400,8 @@
                                 把里面的密文按原路径还原到另一个目录。
                                 密钥藏在每个文件的头里，所以<strong>任何一台部署了本程序的机器都能解</strong>——
                                 不需要这里的同步任务，也不需要在这台机器上设置过加密密码。
-                                密码忘了、或者文件头里没带钥匙牌的老文件，用「导出私钥」
-                                得到的 <code>*-key.json</code> 也能解。
+                                密码忘了、或者文件头里没带钥匙牌的老文件，用任务里导出的
+                                <code>*-key.json</code> 密钥文件也能解。
                                 同时认群晖 Cloud Sync 格式（<code>__CLOUDSYNC_ENC__</code>）的老密文，
                                 即以前用群晖或本程序旧版本加密上传到网盘的那些。
                             </p>
@@ -507,10 +440,9 @@
                                accept=".json,application/json"
                                onchange="app.onDecryptKeysPicked()">
                         <p class="settings-field-desc" style="margin-top:6px;">
-                            选任务里「重新导出本任务私钥」得到的
-                            <code>baudusync-task-N-key.json</code>，或者全局设置里
-                            「导出解密密钥包」得到的文件。可多选；只在本次解密时读进内存，
-                            <strong>不会保存到磁盘</strong>。
+                            选任务里「重新导出本任务密钥文件」得到的
+                            <code>baudusync-task-N-key.json</code>（创建加密任务时会自动下载一份）。
+                            可多选；只在本次解密时读进内存，<strong>不会保存到磁盘</strong>。
                         </p>
                         <div id="decrypt-keyfiles-info" class="settings-field-desc"
                              style="margin-top:4px;"></div>
@@ -519,13 +451,13 @@
                     <div class="form-group">
                         <label>加密密码</label>
                         <input type="password" id="decrypt-password" class="input"
-                               placeholder="加密那个文件时用的密码；有任务私钥文件时可留空"
+                               placeholder="加密那个文件时用的密码；有任务密钥文件时可留空"
                                autocomplete="off"
                                onkeydown="if(event.key==='Enter')app.startDecrypt()">
                         <p class="settings-field-desc" style="margin-top:6px;">
                             用来当场解开文件头里的钥匙牌，<strong>不存库、不写日志</strong>。
                             上传的是<strong>密钥包</strong>时，里面的密钥还套着密码，仍需填写；
-                            上传的是<strong>任务私钥</strong>则可以不填。
+                            上传的是<strong>任务密钥文件</strong>则可以不填。
                         </p>
                     </div>
 
@@ -886,13 +818,17 @@
                     上传前在本地加密，网盘上只有密文，文件名和路径保持不变。
                     <strong>只影响之后新传的文件</strong>，云端已有的明文文件不会重传，下载时原样取回。
                 </p>
-                <p class="settings-field-desc" id="task-enc-warn" style="display:none;color:var(--color-danger);margin-top:4px;">
-                    还没有设置加密密码，请先到「全局设置 → 客户端加密」设置。
-                </p>
+                <div id="task-enc-password-row" style="display:none;margin-top:8px;">
+                    <input type="password" id="task-enc-password" class="input"
+                           placeholder="设置加密密码（至少 8 位）" autocomplete="new-password">
+                    <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-password-hint">
+                        密码忘了就解不开。保存后会下载一个<strong>密钥文件</strong>，那个文件同样能解密，请离线保存。
+                    </p>
+                </div>
                 <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-key-row">
-                    <span id="task-enc-key-desc">每个加密任务的私钥会在创建时自动下载一次。</span>
+                    <span id="task-enc-key-desc">每个加密任务的密钥文件会在保存时自动下载一次。</span>
                     <a href="javascript:void(0)" id="task-enc-key-link" style="display:none;"
-                       onclick="app.exportTaskKey()">重新导出本任务私钥</a>
+                       onclick="app.exportTaskKey()">重新导出本任务密钥文件</a>
                 </p>
             </div>
             <div class="form-group" id="task-ignored-group" style="display:none;">

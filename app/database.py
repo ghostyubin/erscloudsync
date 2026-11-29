@@ -68,11 +68,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     filter_exclude TEXT DEFAULT '',
     max_file_size INTEGER DEFAULT 0,
     delete_after_sync INTEGER DEFAULT 0,
-    -- 客户端加密：只加密内容，文件名和路径不变。enc_wrapped 是用全局 KEK
-    -- 包裹后的任务密钥（base64），第一次上传时才生成。
+    -- 客户端加密：只加密内容，文件名和路径不变。
+    -- 每个任务一把独立的密码：enc_salt 是该密码的 scrypt 盐，enc_wrapped 是
+    -- 用它派生的 KEK 包裹后的任务密钥（base64）。enc_sealed 是同一把任务密钥
+    -- 用本机 enc.key 包的一份，供重启后无人值守自动解锁；没有它（或 enc.key
+    -- 丢了）就得在任务里重新输一次密码。
+    -- 老库里这三个字段留空的任务是「全局密码」时代的，代码里走 legacy 分支。
     enc_enabled INTEGER DEFAULT 0,
     enc_wrapped TEXT DEFAULT '',
     enc_key_id INTEGER DEFAULT 0,
+    enc_salt TEXT DEFAULT '',
+    enc_sealed TEXT DEFAULT '',
     -- 历史遗留：曾经支持过「群晖兼容格式」，现在只有 bsenc 一种，
     -- 这三列保留是为了不动老库结构，代码里已经不再读写。
     enc_format TEXT DEFAULT 'bsenc',
@@ -249,6 +255,10 @@ async def init_db():
             "ALTER TABLE tasks ADD COLUMN enc_enabled INTEGER DEFAULT 0",
             "ALTER TABLE tasks ADD COLUMN enc_wrapped TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN enc_key_id INTEGER DEFAULT 0",
+            # 每任务独立密码：salt + 本机 enc.key 封存的副本。老库里这两列
+            # 为空，等于「还是全局密码时代」，解密走 legacy 分支。
+            "ALTER TABLE tasks ADD COLUMN enc_salt TEXT DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN enc_sealed TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN enc_format TEXT DEFAULT 'bsenc'",
             "ALTER TABLE tasks ADD COLUMN syno_pubkey TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN syno_priv_wrapped TEXT DEFAULT ''",
@@ -385,7 +395,7 @@ async def db_create_task(**kwargs):
         "name", "connection_id", "local_path", "remote_path", "sync_mode",
         "schedule_type", "schedule_interval", "filter_include", "filter_exclude",
         "max_file_size", "delete_after_sync",
-        "enc_enabled", "enc_wrapped", "enc_key_id",
+        "enc_enabled", "enc_wrapped", "enc_key_id", "enc_salt", "enc_sealed",
     }
     cols = []
     vals = []
