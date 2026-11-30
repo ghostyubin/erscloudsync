@@ -73,6 +73,10 @@ LOCAL_SYNC_ROOT = Path(os.environ.get("BAUDUSYNC_SYNC_ROOT", str(BASE_DIR / "syn
 # Downloads directory (for files downloaded from cloud, separate from sync root)
 DOWNLOAD_DIR = Path(os.environ.get("BAUDUSYNC_DOWNLOAD_DIR", "/downloads"))
 
+# 网盘文件界面下载时的中转后缀：先写这个文件，成功后再改名成正式文件名，
+# 中断不会留下一个名字正常但内容截断的文件。启动时会清理 24 小时前的残骸。
+DOWNLOAD_TEMP_SUFFIX = ".bsdl.part"
+
 # Log directory (application + sync logs written to files)
 LOG_DIR = Path(os.environ.get("BAUDUSYNC_LOG_DIR", str(DATA_DIR / "log")))
 

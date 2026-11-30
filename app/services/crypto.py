@@ -386,6 +386,9 @@ class Keyring:
     def __init__(self) -> None:
         self._deks: dict[int, bytes] = {}
         self._blocks: dict[int, bytes] = {}
+        # 「仅下载」任务的源密码：不落内存明文表也行，但每个文件都解一次
+        # enc.key 太浪费。这里只缓存解出来的明文，进程退出即消失。
+        self._remote_passwords: dict[int, str] = {}
         self._legacy_kek_cache: Optional[bytes] = None
         # 并发上传时多个文件同时进来要密钥。不串行化的话每个协程都会生成
         # 一把不同的 DEK 并写库，后写的覆盖先写的——先写那批文件就永远
@@ -431,6 +434,30 @@ class Keyring:
             blob = _unb64(sealed)
             return AESGCM(fk).decrypt(blob[:12], blob[12:], b"bsenc-dek")
         except (InvalidTag, CryptoError):
+            return None
+
+    def _seal_text(self, text: str) -> str:
+        """用本机 enc.key 封一段文本（「仅下载」任务的源密码）。
+
+        和封 DEK 一样的保护级别：库文件单独泄漏解不开，要连 enc.key 一起拿走。
+        密码本身仍然不落库——放到文件里的是密文。
+        """
+        fk = self._read_keyfile(create=True)
+        if not fk or not text:
+            return ""
+        nonce = secrets.token_bytes(12)
+        return _b64(nonce + AESGCM(fk).encrypt(nonce, text.encode(), b"bsenc-pw"))
+
+    def _open_text(self, sealed: str) -> Optional[str]:
+        if not sealed:
+            return None
+        fk = self._read_keyfile()
+        if not fk:
+            return None
+        try:
+            blob = _unb64(sealed)
+            return AESGCM(fk).decrypt(blob[:12], blob[12:], b"bsenc-pw").decode()
+        except (InvalidTag, CryptoError, UnicodeDecodeError):
             return None
 
     async def _global_salt(self) -> str:
@@ -571,6 +598,86 @@ class Keyring:
         except CryptoError:
             return False
 
+    # ---- 「仅下载」任务的源凭据 ----
+    #
+    # 这类任务不上传，它的密码是**加密这批文件的源任务**的。本机拿不到源任务的
+    # salt 和包裹，所以不能像上传任务那样派生 KEK 直接算——只能等真正下载到
+    # 一个密文，读文件头里的钥匙牌，用密码当场解开（见 dek_from_block）。
+    # 为了重启后还能继续，密码用 enc.key 封一份存进 enc_secret。
+    async def set_remote_password(self, task_id: int, password: str) -> None:
+        password = (password or "").strip()
+        if len(password) < MIN_PASSWORD:
+            raise CryptoError(f"密码至少 {MIN_PASSWORD} 位")
+        sealed = await asyncio.to_thread(self._seal_text, password)
+        if not sealed:
+            raise CryptoError(f"读不到本机密钥文件 {KEYFILE.name}，无法保存密码")
+        await db.db_update_task(task_id, enc_secret=sealed)
+        self._remote_passwords[int(task_id)] = password
+
+    async def remote_password(self, task: dict) -> Optional[str]:
+        task_id = int(task["id"])
+        cached = self._remote_passwords.get(task_id)
+        if cached:
+            return cached
+        sealed = (task.get("enc_secret") or "").strip()
+        if not sealed:
+            fresh = await db.db_get_task(task_id)
+            sealed = ((fresh or {}).get("enc_secret") or "").strip()
+        if not sealed:
+            return None
+        password = await asyncio.to_thread(self._open_text, sealed)
+        if password:
+            self._remote_passwords[task_id] = password
+        return password
+
+    async def import_taskkey(self, task_id: int, data: dict) -> dict:
+        """导入 ``baudusync-task-N-key.json``，把里面的 DEK 认成这个任务的。
+
+        用于「在另一台机器上接管一个加密任务的下载」：不需要知道密码，也就
+        不需要文件头里的钥匙牌。密钥用本机 enc.key 封一份存库，重启后照旧。
+        """
+        if not isinstance(data, dict):
+            raise CryptoError("密钥文件内容不是 JSON 对象")
+        fmt = str(data.get("format") or "").strip()
+        if fmt != "bsenc-taskkey":
+            raise CryptoError(
+                "这不是任务密钥文件；要的是任务里导出的 baudusync-task-N-key.json")
+        try:
+            dek = _unb64(str(data["dek"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CryptoError(f"密钥文件内容不完整（{exc}）") from exc
+        if len(dek) != KEY_SIZE:
+            raise CryptoError(f"密钥长度不对（{len(dek)} 字节），文件可能被改过")
+        sealed = await asyncio.to_thread(self._seal_dek, dek)
+        if not sealed:
+            raise CryptoError(f"读不到本机密钥文件 {KEYFILE.name}，无法保存密钥")
+        await db.db_update_task(task_id, enc_enabled=1, enc_sealed=sealed,
+                                enc_key_id=1)
+        async with self._lock:
+            self._deks[int(task_id)] = dek
+            self._blocks.pop(int(task_id), None)
+        logger.info("任务 %s 已导入密钥文件（源任务 %s）",
+                    task_id, data.get("task_id") or "?")
+        return {"ok": True, "message": "密钥文件已导入"}
+
+    async def adopt_dek(self, task: dict, dek: bytes) -> None:
+        """把从文件头解出来的 DEK 认成这个任务的密钥。
+
+        仅下载任务本来没有自己的密钥。第一次解成功一个文件之后存下来，后面
+        每个文件不用再跑一遍 scrypt（32MB / 0.1s），重启也能自动解锁。
+        """
+        task_id = int(task["id"])
+        if self._deks.get(task_id) == dek:
+            return
+        sealed = await asyncio.to_thread(self._seal_dek, dek)
+        updates: dict = {"enc_key_id": 1}
+        if sealed:
+            updates["enc_sealed"] = sealed
+        await db.db_update_task(task_id, **updates)
+        async with self._lock:
+            self._deks[task_id] = dek
+            self._blocks.pop(task_id, None)
+
     # ---- 状态 ----
     async def task_status(self, task: dict) -> dict:
         task_id = int(task["id"])
@@ -590,6 +697,9 @@ class Keyring:
             "legacy": legacy,
             "auto_unlock": auto,
             "unlocked": task_id in self._deks,
+            # 「仅下载」任务：有没有可比对的源密码 / 导入的密钥文件
+            "has_remote_password": bool((fresh.get("enc_secret") or "").strip()),
+            "download_mode": (fresh.get("sync_mode") or "") == "download_only",
         }
 
     async def status(self) -> dict:
@@ -682,6 +792,7 @@ class Keyring:
     def forget_task(self, task_id: int) -> None:
         self._deks.pop(int(task_id), None)
         self._blocks.pop(int(task_id), None)
+        self._remote_passwords.pop(int(task_id), None)
 
     def forget_blocks(self) -> None:
         """设置改了之后让钥匙牌缓存失效（不用重新派生 KEK）。"""
@@ -706,6 +817,10 @@ async def download_keys(task: Optional[dict] = None) -> list[bytes]:
 
     文件名不变，所以「这个文件是哪个任务加密的」只能靠试。自己的任务排第一，
     其它任务的密钥兜底——两个任务指向同一个云端目录时不会解不开。
+
+    自己的任务「有密钥但本机打不开」才报错（那是 enc.key 丢了，得让用户来处理）。
+    只有一把源密码、或者刚导入密钥文件还没封存好的下载任务，这里返回空表，
+    由 ``settle_download`` 去文件头里现解。
     """
     keys: list[bytes] = []
     seen: set[bytes] = set()
@@ -718,8 +833,14 @@ async def download_keys(task: Optional[dict] = None) -> list[bytes]:
     if task and int(task.get("enc_enabled") or 0):
         try:
             _add(await keyring.dek_for_task(task))
-        except (KeyLocked, CryptoError):
-            raise
+        except KeyLocked:
+            fresh = await db.db_get_task(int(task["id"])) or task
+            if (fresh.get("enc_wrapped") or "").strip() or \
+                    (fresh.get("enc_sealed") or "").strip():
+                raise
+            # 既没有包裹的密钥也没有封存副本：这是一个只拿密码接管的下载任务，
+            # 密码能不能用要等文件头拿到才知道，交给调用方。
+            logger.debug("任务 %s 只有源密码，密钥待从文件头解出", task.get("id"))
     try:
         for other in await db.db_list_tasks():
             if task and int(other["id"]) == int(task["id"]):
@@ -763,6 +884,9 @@ async def settle_download(staged: str, final: str,
 
     密钥是「读到头是密文之后」才去取的：绝大多数下载都是明文（没开加密的
     任务、加密前就在云端的旧文件），每个文件都枚举一遍任务密钥纯属浪费。
+
+    手上的密钥都不对时，还会再试一次「源密码解文件头里的钥匙牌」——「仅下载」
+    任务就是这样工作的：它没有自己的密钥，密码是加密这批文件的源任务的。
     """
     if not await asyncio.to_thread(is_encrypted, staged):
         os.replace(staged, final)
@@ -770,24 +894,68 @@ async def settle_download(staged: str, final: str,
 
     if keys is None:
         keys = await download_keys(task)
-    if not keys:
-        _remove(staged)
-        raise KeyLocked("云端的文件是加密的，请到对应任务里输入加密密码解锁")
 
-    last: Optional[Exception] = None
     for key in keys:
-        plain_tmp = final + SUFFIX_PLAIN
-        try:
-            await asyncio.to_thread(decrypt_file, staged, plain_tmp, key)
-            os.replace(plain_tmp, final)
-            _remove(staged)
+        if await _decrypt_with(staged, final, key):
             return True
-        except DecryptError as exc:
-            _remove(plain_tmp)
-            last = exc
-            continue
+
+    derived = None
+    if task is not None:
+        try:
+            derived = await _dek_from_header(staged, task)
+        except CryptoError:
+            # 密文留着也没用（密码不对就是不对），别把中转文件留在用户目录里
+            _remove(staged)
+            raise
+    if derived is not None and await _decrypt_with(staged, final, derived):
+        return True
+
     _remove(staged)
-    raise last or DecryptError("解密失败")
+    if keys or derived is not None:
+        raise DecryptError(
+            "文件和手上的密钥对不上：密码可能不对，或者文件被改过")
+    raise KeyLocked(
+        "云端的文件是加密的，请到对应任务里输入加密密码，或者导入那个任务的密钥文件")
+
+
+async def _decrypt_with(staged: str, final: str, key: bytes) -> bool:
+    """用一把密钥试解，成功就落到 final。失败返回 False（中转文件保留）。"""
+    plain_tmp = final + SUFFIX_PLAIN
+    try:
+        await asyncio.to_thread(decrypt_file, staged, plain_tmp, key)
+        os.replace(plain_tmp, final)
+        _remove(staged)
+        return True
+    except DecryptError:
+        _remove(plain_tmp)
+        return False
+
+
+async def _dek_from_header(staged: str, task: dict) -> Optional[bytes]:
+    """用任务记着的源密码，解这个文件头里的钥匙牌。
+
+    「仅下载」任务没有自己的 DEK：密码属于加密这批文件的源任务，本机也没有
+    它的 salt 与包裹，只能从文件头现解。解出来就认成这个任务的密钥（封存进
+    库），后面每个文件不再跑 scrypt，重启也能自动解锁。
+
+    没配源密码返回 None（交给调用方报「没凭据」）；配了但解不开则抛
+    ``DecryptError``——那是密码不对，报「请去填密码」只会让人更糊涂。
+    """
+    password = await keyring.remote_password(task)
+    if not password:
+        return None
+    header = await asyncio.to_thread(read_header, staged)
+    block = (header or {}).get("block")
+    if not block:
+        return None
+    try:
+        dek = await asyncio.to_thread(dek_from_block, block, password)
+    except CryptoError as exc:
+        raise DecryptError(
+            "源任务的密码解不开这个文件：密码不对，或者这些文件不是用它加密的"
+        ) from exc
+    await keyring.adopt_dek(task, dek)
+    return dek
 
 
 def _remove(path: str) -> None:
@@ -803,19 +971,22 @@ def remove_temp(path: Optional[str]) -> None:
         _remove(path)
 
 
-def cleanup_stale(roots: list[str], max_age: float = 24 * 3600) -> int:
+def cleanup_stale(roots: list[str], max_age: float = 24 * 3600,
+                  extra_suffixes: tuple = ()) -> int:
     """清理上次被 kill 打断留下的中转文件。
 
-    只删我们自己那两个后缀，绝不会碰用户自己的 ``.part``。
+    只删我们自己那两个后缀（加上调用方明确点名的），绝不会碰用户自己的
+    ``.part``。
     """
     removed = 0
     cutoff = time.time() - max_age
+    suffixes = tuple(extra_suffixes) + (SUFFIX_CIPHER, SUFFIX_PLAIN)
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
         for dirpath, _dirs, files in os.walk(root):
             for name in files:
-                if not name.endswith((SUFFIX_CIPHER, SUFFIX_PLAIN)):
+                if not name.endswith(suffixes):
                     continue
                 full = os.path.join(dirpath, name)
                 try:

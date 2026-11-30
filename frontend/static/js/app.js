@@ -1016,7 +1016,10 @@ const App = {
         this._resetEncFields();
         this.onEncToggle();
         const keyLink = document.getElementById('task-enc-key-link');
-        if (keyLink) keyLink.style.display = task.enc_enabled ? '' : 'none';
+        if (keyLink) {
+            keyLink.style.display = (task.enc_enabled && task.sync_mode !== 'download_only')
+                ? '' : 'none';
+        }
         document.getElementById('task-interval').value = (task.schedule_interval || 1800) / 60;
         const syncMode = document.querySelector(`input[name="sync-mode"][value="${task.sync_mode}"]`);
         if (syncMode) syncMode.checked = true;
@@ -1033,14 +1036,22 @@ const App = {
         await this._renderIgnoredList(id);
         // 这个任务的密钥在本机可能解不开（换过机器、enc.key 丢了）。这时候
         // 密码框得说明"填原密码解锁"，否则用户会以为只能改密码。
+        // 仅下载任务又是另一回事：密码是源任务的，只能说清"存了没有"。
         try {
             const detail = await this.api('GET', `/api/tasks/${id}`);
             const st = detail.enc_status || {};
             const hint = document.getElementById('task-enc-password-hint');
-            if (hint && task.enc_enabled && !st.auto_unlock) {
-                hint.innerHTML = '这台机器上没有这个任务的自动解锁副本，'
-                    + '请在这里输入<strong>原密码</strong>解锁（填原密码 = 解锁，'
-                    + '填新密码 = 改密码，两者都会重新导出密钥文件）。';
+            if (hint && task.enc_enabled) {
+                if (st.download_mode) {
+                    hint.innerHTML = st.has_remote_password
+                        ? '已经存了这个任务的源密码。要换就填新的，或者用下面的密钥文件覆盖。'
+                        : '这个任务还没有可用的源密码，也没有导入密钥文件——'
+                          + '同步到密文时会解不开。填源任务的密码，或导入它的密钥文件。';
+                } else if (!st.auto_unlock) {
+                    hint.innerHTML = '这台机器上没有这个任务的自动解锁副本，'
+                        + '请在这里输入<strong>原密码</strong>解锁（填原密码 = 解锁，'
+                        + '填新密码 = 改密码，两者都会重新导出密钥文件）。';
+                }
             }
         } catch (e) { /* 拿不到状态就用默认文案 */ }
         this.openModal('modal-task');
@@ -1048,7 +1059,9 @@ const App = {
 
     /* 同步方向决定加密这一栏怎么说：仅下载时根本不会上传，写「加密上传」
        会让人以为选错了方向；改成「下载时自动解密」，开关本身仍然要留——
-       没有密钥的任务解不开云端的密文。 */
+       没有密钥的任务解不开云端的密文。
+       两种模式的凭据来源不同：上传任务是「给自己设密码」，仅下载任务是
+       「交出源任务的密码或密钥文件」，所以下面要交换提示文案和输入项。 */
     onSyncModeChange() {
         const mode = (document.querySelector('input[name="sync-mode"]:checked') || {}).value
             || 'bidirectional';
@@ -1056,6 +1069,10 @@ const App = {
         const label = document.getElementById('task-enc-label');
         const desc = document.getElementById('task-enc-desc');
         const keyDesc = document.getElementById('task-enc-key-desc');
+        const keyRow = document.getElementById('task-enc-key-row');
+        const pw = document.getElementById('task-enc-password');
+        const keyfileRow = document.getElementById('task-enc-keyfile-row');
+        const keyfileHint = document.getElementById('task-enc-keyfile-hint');
         if (label) label.textContent = downloadOnly ? '下载时自动解密' : '客户端加密';
         if (desc) {
             desc.innerHTML = downloadOnly
@@ -1063,45 +1080,120 @@ const App = {
                   + '文件名和路径保持不变。这个任务只往本地写，不会上传任何东西；'
                   + '但<strong>开关仍要勾上</strong>，否则任务拿不到密钥，密文解不开。'
                 : '上传前在本地加密，网盘上只有密文，文件名和路径保持不变。'
-                  + '<strong>只影响之后新传的文件</strong>，云端已有的明文文件不会重传，下载时原样取回。';
+                  + '<strong>只影响之后新传的文件</strong>，云端已有的明文文件不会重传。'
+                  + '同步回本地会自动解密；「文件」页里点下载拿到的是密文原样。';
         }
         if (keyDesc) {
             keyDesc.textContent = downloadOnly
                 ? ' 这个任务的密钥文件可以离线解同一目录下的密文。'
                 : ' 每个加密任务的密钥文件会在保存时自动下载一次。';
         }
+        // 仅下载任务没有自己的密钥，没什么可导出的，那一行留着只会误导。
+        if (keyRow) keyRow.style.display = (downloadOnly || !this._encOn()) ? 'none' : '';
+        if (keyfileRow) {
+            keyfileRow.style.display = (downloadOnly && this._encOn()) ? '' : 'none';
+        }
+        if (keyfileHint && downloadOnly) {
+            keyfileHint.innerHTML = '选<strong>加密这些文件的那个任务</strong>导出的 '
+                + '<code>baudusync-task-N-key.json</code>，可以和上面的密码二选一，'
+                + '也可以都填（密钥文件优先）。文件只在保存时读一次，不会存到磁盘。';
+        }
+        if (pw) {
+            pw.placeholder = downloadOnly
+                ? (this.editingTaskId ? '源任务密码（留空表示不改）' : '加密这些文件的源任务密码')
+                : (this.editingTaskId ? '输入新密码（留空表示不改）' : '设置加密密码（至少 8 位）');
+        }
+        this._applyEncHint(downloadOnly);
     },
 
-    /* 每次打开任务弹窗都清空密码框：编辑已有加密任务时留空 = 不改密码。 */
+    _encOn() {
+        return !!(document.getElementById('task-enc-enabled') || {}).checked;
+    },
+
+    /* 密码框下面那段说明，按「上传 / 下载」「新建 / 编辑」「本机有没有自动
+       解锁副本」三种情况拼。仅下载任务的密码是源任务的，写"忘了就解不开、
+       保存后会下载密钥文件"完全是错的。 */
+    _applyEncHint(downloadOnly) {
+        const hint = document.getElementById('task-enc-password-hint');
+        if (!hint) return;
+        const editing = !!this.editingTaskId;
+        if (downloadOnly) {
+            hint.innerHTML = editing
+                ? '留空表示保持现有的密码/密钥不变。要换源密码就在这里填新的，'
+                  + '或者用下面的密钥文件覆盖。'
+                : '填<strong>加密这些文件的源任务的密码</strong>（不是你在这里新设的密码）。'
+                  + '不知道密码就导入那个任务的密钥文件。';
+            return;
+        }
+        hint.innerHTML = editing
+            ? '留空表示保持现有密码不变。如果这台机器上没有自动解锁副本，'
+              + '在这里输入<strong>原密码</strong>就能解锁——原密码同时也是当前密码，'
+              + '填它等于解锁、填别的等于改密码。'
+            : '密码忘了就解不开。保存后会下载一个<strong>密钥文件</strong>，'
+              + '那个文件同样能解密，请离线保存。';
+    },
+
+    /* 每次打开任务弹窗都清空密码框与密钥文件：编辑已有加密任务时留空 = 不改。 */
     _resetEncFields() {
         const pw = document.getElementById('task-enc-password');
-        const hint = document.getElementById('task-enc-password-hint');
-        const editing = !!this.editingTaskId;
-        if (pw) {
-            pw.value = '';
-            pw.placeholder = editing
-                ? '输入新密码（留空表示不改）'
-                : '设置加密密码（至少 8 位）';
+        const file = document.getElementById('task-enc-keyfile');
+        if (pw) pw.value = '';
+        if (file) file.value = '';
+        this._encKeyfile = null;
+        const info = document.getElementById('task-enc-keyfile-hint');
+        if (info) {
+            info.innerHTML = '选加密这些文件的那个任务导出的 '
+                + '<code>baudusync-task-N-key.json</code>，就不用记密码。'
+                + '文件只在保存时读一次，不会存到磁盘。';
         }
-        if (hint) {
-            hint.innerHTML = editing
-                ? '留空表示保持现有密码不变。如果这台机器上没有自动解锁副本，'
-                  + '在这里输入<strong>原密码</strong>就能解锁——原密码同时也是当前密码，'
-                  + '填它等于解锁、填别的等于改密码。'
-                : '密码忘了就解不开。保存后会下载一个<strong>密钥文件</strong>，'
-                  + '那个文件同样能解密，请离线保存。';
+        this._resetEncHint();
+    },
+
+    _resetEncHint() {
+        this._applyEncHint(false);
+    },
+
+    /* 选了密钥文件就地解析一次：等保存时才发现不是本程序导出的文件，用户
+       已经点完保存、弹窗也关了，很难对上号。 */
+    async onEncKeyfilePicked() {
+        const input = document.getElementById('task-enc-keyfile');
+        const info = document.getElementById('task-enc-keyfile-hint');
+        this._encKeyfile = null;
+        const file = input && input.files && input.files[0];
+        if (!file) { this._resetEncHint(); return; }
+        try {
+            const text = await file.text();
+            const data = JSON.parse(text);
+            if (!data || data.format !== 'bsenc-taskkey') {
+                throw new Error('不是本程序导出的任务密钥文件');
+            }
+            this._encKeyfile = data;
+            if (info) {
+                info.innerHTML = `已选 <code>${this.escape(file.name)}</code>`
+                    + `（源任务 ${this.escape(String(data.task_id || '?'))}`
+                    + `${data.task_name ? ' · ' + this.escape(data.task_name) : ''}），`
+                    + '保存时导入。';
+            }
+        } catch (e) {
+            input.value = '';
+            if (info) info.textContent = '这个文件用不了：' + e.message;
+            this.toast('密钥文件用不了: ' + e.message, 'warning');
         }
     },
 
     onEncToggle() {
-        const on = !!(document.getElementById('task-enc-enabled') || {}).checked;
+        const on = this._encOn();
         const pwRow = document.getElementById('task-enc-password-row');
-        const keyRow = document.getElementById('task-enc-key-row');
-        const keyLink = document.getElementById('task-enc-key-link');
         if (pwRow) pwRow.style.display = on ? '' : 'none';
-        if (keyRow) keyRow.style.display = on ? '' : 'none';
-        if (keyLink && !on) keyLink.style.display = 'none';
-        if (on) this.onSyncModeChange();
+        if (!on) {
+            const keyRow = document.getElementById('task-enc-key-row');
+            const keyLink = document.getElementById('task-enc-key-link');
+            const keyfileRow = document.getElementById('task-enc-keyfile-row');
+            if (keyRow) keyRow.style.display = 'none';
+            if (keyLink) keyLink.style.display = 'none';
+            if (keyfileRow) keyfileRow.style.display = 'none';
+        }
+        this.onSyncModeChange();
     },
 
     async saveTask() {
@@ -1117,15 +1209,24 @@ const App = {
         const maxSizeMB = parseInt(document.getElementById('task-max-size').value) || 0;
         const encEnabled = !!document.getElementById('task-enc-enabled').checked;
         const encPassword = ((document.getElementById('task-enc-password') || {}).value || '').trim();
+        const encKeyfile = this._encKeyfile || null;
+        const downloadOnly = syncMode === 'download_only';
         if (encPassword && encPassword.length < 8) {
             this.toast('加密密码至少 8 位', 'warning');
             return;
         }
-        if (encEnabled && !this.editingTaskId && !encPassword) {
+        if (encEnabled && downloadOnly) {
+            // 仅下载任务：密码/密钥都属于**源任务**，本机没法凭空生成，所以新建
+            // 时必须给一个；编辑时留空 = 沿用原来那套。
+            if (!this.editingTaskId && !encPassword && !encKeyfile) {
+                this.toast('「仅下载」任务要解密，请填写源任务的密码或导入密钥文件', 'warning');
+                return;
+            }
+        } else if (encEnabled && !this.editingTaskId && !encPassword) {
             this.toast('开启加密要设置一个密码（至少 8 位）', 'warning');
             return;
         }
-        if (encEnabled && this.editingTaskId) {
+        if (encEnabled && this.editingTaskId && !downloadOnly) {
             // 原来是明文任务、现在刚勾上加密：这时候也必须给密码，否则会留下
             // 一个「开了加密却没密钥」的任务，第一次同步才报错。
             const old = this.tasks.find(t => t.id === this.editingTaskId) || {};
@@ -1144,6 +1245,7 @@ const App = {
             enc_enabled: encEnabled,
         };
         if (encEnabled && encPassword) payload.enc_password = encPassword;
+        if (encEnabled && encKeyfile) payload.enc_keyfile = encKeyfile;
         try {
             let r;
             if (this.editingTaskId) {
@@ -2233,7 +2335,8 @@ const App = {
                 file_name: fileName,
                 file_size: fileSize,
             });
-            this.toast(`已添加下载任务: ${fileName}`, 'success');
+            this.toast(`已添加下载任务: ${fileName}（加密任务的下载结果是密文，到「解密」页解）`,
+                       'success');
         } catch (e) {
             this.toast('下载失败: ' + e.message, 'error');
         }

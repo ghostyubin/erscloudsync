@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     enc_key_id INTEGER DEFAULT 0,
     enc_salt TEXT DEFAULT '',
     enc_sealed TEXT DEFAULT '',
+    -- 「仅下载」任务专用的源密码：加密这批文件的密码属于**源任务**，
+    -- 本机没有它的 salt 和包裹，只能用密码去解文件头里的钥匙牌。密码本身
+    -- 仍不落库，这里存的是用 enc.key 封存后的内容。reencrypt 无关。
+    enc_secret TEXT DEFAULT '',
     -- 历史遗留：曾经支持过「群晖兼容格式」，现在只有 bsenc 一种，
     -- 这三列保留是为了不动老库结构，代码里已经不再读写。
     enc_format TEXT DEFAULT 'bsenc',
@@ -259,6 +263,8 @@ async def init_db():
             # 为空，等于「还是全局密码时代」，解密走 legacy 分支。
             "ALTER TABLE tasks ADD COLUMN enc_salt TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN enc_sealed TEXT DEFAULT ''",
+            # 「仅下载」任务的源密码（用 enc.key 封存）。见加密模型说明。
+            "ALTER TABLE tasks ADD COLUMN enc_secret TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN enc_format TEXT DEFAULT 'bsenc'",
             "ALTER TABLE tasks ADD COLUMN syno_pubkey TEXT DEFAULT ''",
             "ALTER TABLE tasks ADD COLUMN syno_priv_wrapped TEXT DEFAULT ''",
@@ -396,6 +402,7 @@ async def db_create_task(**kwargs):
         "schedule_type", "schedule_interval", "filter_include", "filter_exclude",
         "max_file_size", "delete_after_sync",
         "enc_enabled", "enc_wrapped", "enc_key_id", "enc_salt", "enc_sealed",
+        "enc_secret",
     }
     cols = []
     vals = []

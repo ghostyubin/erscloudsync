@@ -13,13 +13,16 @@ from pydantic import BaseModel
 from typing import Optional
 
 from app import database as db
-from app.config import DOWNLOAD_DIR
-from app.services import crypto
+from app.config import DOWNLOAD_DIR, DOWNLOAD_TEMP_SUFFIX
 from app.services.traffic import traffic
 from app.utils.helpers import get_provider
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 logger = logging.getLogger(__name__)
+
+# 下载中转后缀。和加密的 .bsenc.part 分开：这里落盘的是密文原样，不解密，
+# 也不会被加密残留清理当成自己的东西。
+DOWNLOAD_SUFFIX = DOWNLOAD_TEMP_SUFFIX
 
 # In-memory progress tracking: dl_id -> {transferred, total, speed, current_file, ...}
 _progress: dict[int, dict] = {}
@@ -58,6 +61,13 @@ def _spawn(coro):
     _bg_tasks.add(t)
     t.add_done_callback(_bg_tasks.discard)
     return t
+
+
+def _remove_temp(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 class CreateDownloadRequest(BaseModel):
@@ -224,15 +234,19 @@ async def _download_single(dl_id: int, provider, remote_path: str,
         traffic.set_live(f"dl:{dl_id}", transferred)
 
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
-    # 加密任务的文件在云端是密文（文件名没变，只能靠读头判断）。先下到中转
-    # 文件，认出是密文就解到目标路径，否则直接改名。
-    staged = local_path + crypto.SUFFIX_CIPHER
+    # 这里是「网盘文件界面里点下载」，按原样把字节落盘：加密任务的文件下来
+    # 就是密文（文件名没变，所以看起来像坏文件）。自动解密只在「仅下载」同步
+    # 任务里做——那种任务要长期跟着云端变，写下的必须是能直接打开的明文。
+    #
+    # 先落中转文件再改名：下载中途失败/取消时不会留下一个名字正常、内容截断
+    # 的文件，用户也不会误以为已经下完了。
+    staged = local_path + DOWNLOAD_SUFFIX
     try:
         await provider.download_file(remote_path, staged, progress_cb)
-        await crypto.settle_download(staged, local_path)
+        os.replace(staged, local_path)
     finally:
         traffic.clear_live(f"dl:{dl_id}")
-        crypto.remove_temp(staged)
+        _remove_temp(staged)
 
     _progress[dl_id]["transferred"] = total_size
     _progress[dl_id]["processed_files"] = 1
@@ -303,12 +317,12 @@ async def _download_folder(dl_id: int, provider, remote_path: str,
                 _progress[dl_id]["speed"] = speed
             traffic.set_live(f"dl:{dl_id}", transferred + transferred_bytes)
 
-        staged = f_local + crypto.SUFFIX_CIPHER
+        staged = f_local + DOWNLOAD_SUFFIX
         try:
             await provider.download_file(f.path, staged, progress_cb)
-            await crypto.settle_download(staged, f_local)
+            os.replace(staged, f_local)
         finally:
-            crypto.remove_temp(staged)
+            _remove_temp(staged)
         transferred += f.size
         processed += 1
         traffic.add("download", f.size)

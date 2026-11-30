@@ -112,7 +112,11 @@ class CreateTaskRequest(BaseModel):
     delete_after_sync: int = 0
     enc_enabled: bool = False
     # 勾了加密就必须给密码：这个任务的密钥由它派生，服务端不存明文。
+    # 「仅下载」任务例外——它们的密码是**源任务**的，见 _needs_remote_key。
     enc_password: str = ""
+    # 也可以直接导入源任务导出的密钥文件（baudusync-task-N-key.json），
+    # 那样连密码都不用知道。
+    enc_keyfile: Optional[dict] = None
 
 
 class UpdateTaskRequest(BaseModel):
@@ -131,11 +135,17 @@ class UpdateTaskRequest(BaseModel):
     enc_password: Optional[str] = None
     # 本机 enc.key 丢了、又换过机器时才需要：用原密码解锁才能重包裹。
     enc_old_password: Optional[str] = None
+    # 「仅下载」任务：导入源任务导出的密钥文件，代替密码。
+    enc_keyfile: Optional[dict] = None
     status: Optional[str] = None
 
 
 class TaskKeyRequest(BaseModel):
     password: str
+
+
+class TaskKeyfileRequest(BaseModel):
+    keyfile: dict
 
 
 async def _export_task_key(task_id: int) -> Optional[dict]:
@@ -147,6 +157,38 @@ async def _export_task_key(task_id: int) -> Optional[dict]:
     return crypto.keyring.task_keyfile(task, dek)
 
 
+def _is_download_task(task_or_mode) -> bool:
+    """「仅下载」任务的加密语义和别的相反：它不上传，只解密。
+
+    别的任务密码由自己掌握（派生 KEK 包裹自己的 DEK）；仅下载任务面对的是
+    别人加密的文件，密码/密钥都属于**源任务**，本机只能靠文件头里的钥匙牌
+    现解。这两种处理完全不同，很多地方都要分开走。
+    """
+    mode = task_or_mode if isinstance(task_or_mode, str) else \
+        (task_or_mode or {}).get("sync_mode")
+    return mode == "download_only"
+
+
+async def _apply_download_key(task_id: int, password: str,
+                              keyfile: Optional[dict]) -> None:
+    """给「仅下载」任务装上源凭据（密码和/或密钥文件）。"""
+    if keyfile:
+        await crypto.keyring.import_taskkey(task_id, keyfile)
+    if password:
+        await crypto.keyring.set_remote_password(task_id, password)
+
+
+# 这些列是给后端自己用的密钥材料（都是密文，但没必要送到浏览器）。
+# 前端只需要知道「开没开加密」，细节走 /api/tasks/{id} 的 enc_status。
+_SECRET_COLUMNS = ("enc_wrapped", "enc_salt", "enc_sealed", "enc_secret")
+
+
+def _public_task(task: dict) -> dict:
+    for col in _SECRET_COLUMNS:
+        task.pop(col, None)
+    return task
+
+
 @router.get("")
 async def list_tasks():
     tasks = await db.db_list_tasks()
@@ -156,7 +198,7 @@ async def list_tasks():
         task["is_running"] = SyncEngine.is_running(task["id"])
         if progress:
             task["progress"] = _progress_payload(progress)
-        result.append(task)
+        result.append(_public_task(task))
     return {"tasks": result}
 
 
@@ -174,7 +216,7 @@ async def get_task(task_id: int):
             task["enc_status"] = await crypto.keyring.task_status(task)
         except Exception:  # noqa: BLE001 - 状态展示不该让详情页打不开
             task["enc_status"] = {}
-    return task
+    return _public_task(task)
 
 
 @router.post("")
@@ -185,7 +227,14 @@ async def create_task(req: CreateTaskRequest):
         raise HTTPException(404, "Connection not found")
 
     password = (req.enc_password or "").strip()
-    if req.enc_enabled and not password:
+    download_task = _is_download_task(req.sync_mode)
+    if req.enc_enabled and download_task:
+        # 仅下载任务要的是源凭据：拿到手才能解开下载下来的密文。
+        if not password and not req.enc_keyfile:
+            raise HTTPException(
+                400, "「仅下载」任务开启解密时，请填写源任务的加密密码，"
+                     "或者导入那个任务导出的密钥文件")
+    elif req.enc_enabled and not password:
         raise HTTPException(400, "开启加密必须设置密码（至少 8 位）")
 
     task_id = await db.db_create_task(
@@ -207,7 +256,10 @@ async def create_task(req: CreateTaskRequest):
         # 密码只在这一刻存在：派生 KEK、包裹任务密钥，然后就丢掉。
         # 失败就把刚建的任务收回，别留一个"开了加密但没密钥"的半成品。
         try:
-            await crypto.keyring.setup_task(task_id, password)
+            if download_task:
+                await _apply_download_key(task_id, password, req.enc_keyfile)
+            else:
+                await crypto.keyring.setup_task(task_id, password)
         except crypto.CryptoError as exc:
             await db.db_delete_task(task_id)
             raise HTTPException(400, str(exc))
@@ -218,9 +270,9 @@ async def create_task(req: CreateTaskRequest):
         await scheduler.schedule_task(task)
 
     result = {"id": task_id, "status": "created"}
-    if req.enc_enabled and task:
+    if req.enc_enabled and task and not download_task:
         # 创建时就把密钥文件交出去。用户丢了密码时它是唯一出路，不能等到
-        # 第一次上传才生成。
+        # 第一次上传才生成。仅下载任务没有自己的密钥，没什么可导出的。
         try:
             keyfile = await _export_task_key(task_id)
             if keyfile:
@@ -239,7 +291,7 @@ async def update_task(task_id: int, req: UpdateTaskRequest):
 
     updates = {k: v for k, v in req.model_dump().items()
                if v is not None
-               and k not in ("enc_password", "enc_old_password")}
+               and k not in ("enc_password", "enc_old_password", "enc_keyfile")}
     password = (req.enc_password or "").strip()
     if "enc_enabled" in updates:
         enabled = bool(updates["enc_enabled"])
@@ -251,13 +303,23 @@ async def update_task(task_id: int, req: UpdateTaskRequest):
 
     # 改密码：只重包裹同一个密钥，云端文件一个都不用重传。
     key_error = ""
-    if password:
+    download_task = _is_download_task(
+        updates.get("sync_mode") or task.get("sync_mode"))
+    if password or req.enc_keyfile:
         fresh = await db.db_get_task(task_id)
         if not fresh or not int(fresh.get("enc_enabled") or 0):
             raise HTTPException(400, "请先勾选「客户端加密」再设置密码")
         try:
-            await crypto.keyring.setup_task(
-                task_id, password, old_password=req.enc_old_password or "")
+            if download_task:
+                # 仅下载任务：这里的密码/密钥是源任务的，覆盖旧的即可。
+                await _apply_download_key(task_id, password, req.enc_keyfile)
+            else:
+                if req.enc_keyfile:
+                    raise HTTPException(
+                        400, "密钥文件只用于「仅下载」任务；"
+                             "这个任务要解密请直接填密码")
+                await crypto.keyring.setup_task(
+                    task_id, password, old_password=req.enc_old_password or "")
         except crypto.CryptoError as exc:
             key_error = str(exc)
 
@@ -270,7 +332,7 @@ async def update_task(task_id: int, req: UpdateTaskRequest):
     result = {"status": "updated"}
     if key_error:
         result["key_error"] = f"密码没有保存：{key_error}"
-    elif password:
+    elif password and not download_task:
         # 只有「刚设了密码 / 改了密码」才重新给密钥文件。每次编辑任务都弹一次
         # 下载会很烦，而密钥本身并没有变。
         try:
@@ -303,10 +365,39 @@ async def unlock_task(task_id: int, req: TaskKeyRequest):
         raise HTTPException(404, "Task not found")
     if not int(task.get("enc_enabled") or 0):
         raise HTTPException(400, "这个任务没有开启加密")
+    if _is_download_task(task) and not (task.get("enc_wrapped") or "").strip():
+        # 仅下载任务没有自己的包裹密钥，「解锁」就是记住源密码。
+        try:
+            await crypto.keyring.set_remote_password(task_id, req.password)
+        except crypto.CryptoError as exc:
+            raise HTTPException(400, str(exc))
+        return {"ok": True, "message": "已保存源密码，下次同步就能解密"}
     try:
         return await crypto.keyring.unlock_task(task_id, req.password)
     except crypto.CryptoError as exc:
         raise HTTPException(400, str(exc))
+
+
+@router.post("/{task_id}/keyfile")
+async def import_task_keyfile(task_id: int, req: TaskKeyfileRequest):
+    """导入任务密钥文件，把里面的密钥认成这个任务的。
+
+    主要给「仅下载」任务用：在另一台机器上不想输密码，就把源任务导出的
+    ``baudusync-task-N-key.json`` 拖进来。上传任务也可用——效果等同于拿到
+    自己的 DEK，但不会动密码包裹，改密码仍然要旧密码。
+    """
+    task = await db.db_get_task(task_id)
+    if not task:
+        raise HTTPException(404, "Task not found")
+    try:
+        result = await crypto.keyring.import_taskkey(task_id, req.keyfile)
+    except crypto.CryptoError as exc:
+        raise HTTPException(400, str(exc))
+    # 任务刚拿到可用密钥，顺手把调度器里的对象换掉
+    fresh = await db.db_get_task(task_id)
+    if fresh:
+        await scheduler.schedule_task(fresh)
+    return result
 
 
 @router.post("/{task_id}/key")
@@ -320,6 +411,10 @@ async def export_task_key(task_id: int, req: TaskKeyRequest):
         raise HTTPException(404, "Task not found")
     if not int(task.get("enc_enabled") or 0):
         raise HTTPException(400, "这个任务没有开启加密")
+    if _is_download_task(task) and not (task.get("enc_wrapped") or "").strip():
+        raise HTTPException(
+            400, "「仅下载」任务的密钥来自源任务，这里导不出来；"
+                 "要备份密钥请到加密这些文件的那个任务里导出")
     if not await crypto.keyring.verify_task_password(task_id, req.password):
         raise HTTPException(400, "密码不正确")
     try:

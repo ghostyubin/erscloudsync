@@ -416,9 +416,10 @@
                         </div>
                         <p class="settings-field-desc" style="margin-top:6px;">
                             放密文的那一层，子目录会一起递归处理。
-                            <strong>本地的同步目录里不会有密文</strong>——加密只发生在上传云端时，
-                            从云端同步回来的文件落盘前就已经解密了。这里的输入通常是
-                            「用网盘客户端/rclone 从云端下载下来的那份」。
+                            <strong>「文件」页里点下载拿到的是密文原样</strong>（文件名还是原名，
+                            但内容打不开），要在这里解；想让它下载时就自动解好，建一个
+                            「仅下载」同步任务、在里面填密码或导入密钥文件。
+                            同步目录里不会出现密文——从云端同步下来的文件落盘前就已经解了。
                         </p>
                     </div>
 
@@ -816,13 +817,23 @@
                 </label>
                 <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-desc">
                     上传前在本地加密，网盘上只有密文，文件名和路径保持不变。
-                    <strong>只影响之后新传的文件</strong>，云端已有的明文文件不会重传，下载时原样取回。
+                    <strong>只影响之后新传的文件</strong>，云端已有的明文文件不会重传。
+                    同步回本地会自动解密；「文件」页里点下载拿到的是密文原样。
                 </p>
                 <div id="task-enc-password-row" style="display:none;margin-top:8px;">
                     <input type="password" id="task-enc-password" class="input"
                            placeholder="设置加密密码（至少 8 位）" autocomplete="new-password">
                     <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-password-hint">
                         密码忘了就解不开。保存后会下载一个<strong>密钥文件</strong>，那个文件同样能解密，请离线保存。
+                    </p>
+                </div>
+                <div id="task-enc-keyfile-row" style="display:none;margin-top:8px;">
+                    <label style="font-size:13px;">或者导入密钥文件（可留空）</label>
+                    <input type="file" id="task-enc-keyfile" class="input"
+                           accept=".json,application/json" onchange="app.onEncKeyfilePicked()">
+                    <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-keyfile-hint">
+                        选加密这些文件的那个任务导出的 <code>baudusync-task-N-key.json</code>，
+                        就不用记密码。文件只在保存时读一次，不会存到磁盘。
                     </p>
                 </div>
                 <p class="settings-field-desc" style="margin-top:6px;" id="task-enc-key-row">
